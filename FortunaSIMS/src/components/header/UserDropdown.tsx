@@ -37,6 +37,7 @@ export default function UserDropdown() {
   function handleLogout() {
 
     localStorage.removeItem("sims_user");
+    localStorage.removeItem("sims_token");
 
     window.location.href = "/signin";
 

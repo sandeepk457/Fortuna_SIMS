@@ -56,6 +56,12 @@ const res = await fetch(`${API_URL}/api/auth/login`, {
 
       localStorage.setItem("sims_user", JSON.stringify(data.user));
 
+      if (data.token) {
+        localStorage.setItem("sims_token", data.token);
+      } else {
+        localStorage.removeItem("sims_token");
+      }
+
       router.push("/");
 
     } else {

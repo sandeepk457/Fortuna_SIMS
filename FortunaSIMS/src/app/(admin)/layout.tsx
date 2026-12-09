@@ -80,6 +80,7 @@ export default function AdminLayout({
 
       if (!user) {
         localStorage.removeItem("sims_user");
+        localStorage.removeItem("sims_token");
         router.replace("/signin");
         return;
       }
@@ -89,6 +90,7 @@ export default function AdminLayout({
       console.error("Invalid authentication data:", error);
 
       localStorage.removeItem("sims_user");
+      localStorage.removeItem("sims_token");
       router.replace("/signin");
       return;
     } finally {

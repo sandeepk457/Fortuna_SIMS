@@ -1,655 +1,460 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
-import PageBreadcrumb from "@/components/common/PageBreadCrumb";
+import React, { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { Download, Plus, RefreshCw, RotateCcw, Search, Settings } from "lucide-react";
+import PageBreadcrumb from "@/components/common/PageBreadCrumb";
+import ConfirmDialog, { type ConfirmRemarks } from "@/components/cycle-count/ConfirmDialog";
+import { ErrorBanner, SkeletonRows } from "@/components/cycle-count/PageState";
+import SettingsDialog from "@/components/cycle-count/SettingsDialog";
+import { ApprovalBadge, PlanStatusBadge } from "@/components/cycle-count/StatusBadge";
+import { Toast, useToast } from "@/components/cycle-count/Toast";
+import { useCcBase, useCcQuery } from "@/components/cycle-count/useCcData";
+import {
+  btnBlue,
+  btnOutline,
+  btnRed,
+  cx,
+  countTypeLabel,
+  formatDate,
+  formatMoney,
+  inputCls,
+  labelCls,
+  linkBtn,
+} from "@/components/cycle-count/ui";
+import { ccApi, errorMessage } from "@/lib/cycleCountApi";
+import type { CcPlanListRow } from "@/types/cycleCount";
 
-/** Fortuna Theme Colors */
-const FORTUNA_PRIMARY_RED = "#C8102E";
-const FORTUNA_SECONDARY_BLUE = "#005F99";
+const PAGE_SIZES = [10, 20, 50, 100];
+const EXPORT_PAGE_SIZE = 100;
+const SEARCH_DELAY_MS = 400;
 
-/** Status list (must match your dropdown) */
-const CC_STATUS = [
-  "Draft",
-  "Planned",
-  "Counting In-Progress",
-  "Awaiting Approval",
-  "Approved",
-  "Posted",
-  "Cancelled",
-];
+type PendingAction = { kind: "release" | "delete" | "close"; plan: CcPlanListRow } | null;
 
-/** Tabs like GRN list */
-const TABS = [
-  { key: "all", label: "All" },
-  { key: "drafts", label: "Drafts" },
-  { key: "planned", label: "Planned" },
-  { key: "inprogress", label: "Counting In-Progress" },
-  { key: "awaiting", label: "Awaiting Approval" },
-  { key: "approved", label: "Approved" },
-  { key: "posted", label: "Posted" },
-  { key: "cancelled", label: "Cancelled" },
-];
-
-/** Helpers */
-function classNames(...v: (string | false | null | undefined)[]) {
-  return v.filter(Boolean).join(" ");
-}
-function withinRange(dateISO: string | null, from: string | null, to: string | null) {
-  if (!dateISO) return true;
-  const t = new Date(dateISO).getTime();
-  if (from) {
-    const f = new Date(from).getTime();
-    if (t < f) return false;
-  }
-  if (to) {
-    const e = new Date(to).getTime();
-    if (t > e) return false;
-  }
-  return true;
-}
-function todayISO() {
-  const d = new Date();
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd}`;
-}
+const csvCell = (value: unknown) => {
+  const text = value === null || value === undefined ? "" : String(value);
+  const safe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+  return `"${safe.replace(/"/g, '""')}"`;
+};
 
 export default function CycleCountListPage() {
   const router = useRouter();
+  const base = useCcBase();
+  const { toast, showToast, clearToast } = useToast();
 
-  /** Demo data (replace with API later) */
-  const [data, setData] = useState([
-    {
-      ccNo: "CC-2026-0007",
-      createdOn: "2026-02-12",
-      warehouse: "WH-002",
-      type: "Cycle Count",
-      method: "Blind Count",
-      scopeType: "Bin",
-      scopeValue: "Z-A-01-01 → Z-A-01-10",
-      scheduledOn: "2026-02-14",
-      status: "Counting In-Progress",
-      skuCount: 42,
-      varianceQty: -730,
-      accuracyPct: 94.3,
-      assigned: ["Ravi", "Kiran"],
-    },
-    {
-      ccNo: "CC-2026-0006",
-      createdOn: "2026-02-08",
-      warehouse: "WH-001",
-      type: "Cycle Count",
-      method: "Guided Count",
-      scopeType: "SKU",
-      scopeValue: "FAST MOVING (A-class)",
-      scheduledOn: "2026-02-10",
-      status: "Awaiting Approval",
-      skuCount: 18,
-      varianceQty: -40,
-      accuracyPct: 99.1,
-      assigned: ["Aparna"],
-    },
-    {
-      ccNo: "CC-2026-0005",
-      createdOn: "2026-01-20",
-      warehouse: "WH-003",
-      type: "Physical Audit",
-      method: "Blind Count",
-      scopeType: "Warehouse",
-      scopeValue: "Full WH",
-      scheduledOn: "2026-01-28",
-      status: "Posted",
-      skuCount: 220,
-      varianceQty: -10,
-      accuracyPct: 99.99,
-      assigned: ["Suresh", "Divya"],
-    },
-    {
-      ccNo: "CC-2026-0004",
-      createdOn: "2026-01-14",
-      warehouse: "WH-002",
-      type: "Cycle Count",
-      method: "Guided Count",
-      scopeType: "Bin",
-      scopeValue: "QC_HOLD",
-      scheduledOn: "2026-01-15",
-      status: "Cancelled",
-      skuCount: 6,
-      varianceQty: 0,
-      accuracyPct: 0,
-      assigned: ["Ravi"],
-    },
-    {
-      ccNo: "CC-2026-0008",
-      createdOn: todayISO(),
-      warehouse: "WH-001",
-      type: "Cycle Count",
-      method: "Blind Count",
-      scopeType: "Bin",
-      scopeValue: "Z-B-01-01 → Z-B-01-05",
-      scheduledOn: "2026-02-20",
-      status: "Draft",
-      skuCount: 12,
-      varianceQty: 0,
-      accuracyPct: 0,
-      assigned: ["Kiran"],
-    },
-  ]);
-
-  /** Tabs */
-  const [activeTab, setActiveTab] = useState("all");
-
-  /** Filters (GRN style) */
+  const [status, setStatus] = useState("");
+  const [searchText, setSearchText] = useState("");
   const [search, setSearch] = useState("");
-  const [warehouseFilter, setWarehouseFilter] = useState("All");
-  const [statusFilter, setStatusFilter] = useState("All");
-  const [scheduledFrom, setScheduledFrom] = useState("");
-  const [scheduledTo, setScheduledTo] = useState("");
+  const [warehouseId, setWarehouseId] = useState("");
+  const [countType, setCountType] = useState("");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+  const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(PAGE_SIZES[0]);
 
-  /** Pagination */
-  const [currentPage, setCurrentPage] = useState(1);
-  const [itemsPerPage, setItemsPerPage] = useState(10);
+  const [pending, setPending] = useState<PendingAction>(null);
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
-  /** Base by tab */
-  const tabFilteredBase = useMemo(() => {
-    if (activeTab === "drafts") return data.filter((x) => x.status === "Draft");
-    if (activeTab === "planned") return data.filter((x) => x.status === "Planned");
-    if (activeTab === "inprogress") return data.filter((x) => x.status === "Counting In-Progress");
-    if (activeTab === "awaiting") return data.filter((x) => x.status === "Awaiting Approval");
-    if (activeTab === "approved") return data.filter((x) => x.status === "Approved");
-    if (activeTab === "posted") return data.filter((x) => x.status === "Posted");
-    if (activeTab === "cancelled") return data.filter((x) => x.status === "Cancelled");
-    return data;
-  }, [data, activeTab]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setSearch(searchText.trim());
+      setPage(1);
+    }, SEARCH_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [searchText]);
 
-  /** Apply filters (important: filters apply to stats + export also, like GRN) */
-  const filteredData = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return tabFilteredBase.filter((r) => {
-      const hay = [
-        r.ccNo,
-        r.warehouse,
-        r.type,
-        r.method,
-        r.scopeType,
-        r.scopeValue,
-        r.status,
-        ...(r.assigned || []),
-      ]
-        .join(" ")
-        .toLowerCase();
-
-      const okSearch = q ? hay.includes(q) : true;
-      const okWh = warehouseFilter === "All" ? true : r.warehouse === warehouseFilter;
-      const okStatus = statusFilter === "All" ? true : r.status === statusFilter;
-      const okDate = withinRange(r.scheduledOn, scheduledFrom || null, scheduledTo || null);
-
-      return okSearch && okWh && okStatus && okDate;
-    });
-  }, [tabFilteredBase, search, warehouseFilter, statusFilter, scheduledFrom, scheduledTo]);
-
-  const totalPages = Math.max(1, Math.ceil(filteredData.length / itemsPerPage));
-  const pageSafe = Math.min(currentPage, totalPages);
-
-  const paginatedData = filteredData.slice(
-    (pageSafe - 1) * itemsPerPage,
-    pageSafe * itemsPerPage
+  const dateError = dateFrom && dateTo && dateFrom > dateTo ? "From date is after To date." : "";
+  const filters = useMemo(
+    () => ({
+      search,
+      warehouse_id: warehouseId,
+      count_type: countType,
+      date_from: dateError ? "" : dateFrom,
+      date_to: dateError ? "" : dateTo,
+    }),
+    [search, warehouseId, countType, dateFrom, dateTo, dateError]
   );
+  const query = useMemo(() => ({ ...filters, status, page, limit }), [filters, status, page, limit]);
+  const plans = useCcQuery(base.data ? JSON.stringify(query) : null, (signal) => ccApi.plans(query, signal));
 
-  /** Counts for badges (like GRN tab badges) */
-  const badgeCount = useMemo(() => {
-    const base = data; // badges generally show overall counts, like GRN screenshot
-    const map: Record<string, number> = {};
-    map.all = base.length;
-    map.drafts = base.filter((x) => x.status === "Draft").length;
-    map.planned = base.filter((x) => x.status === "Planned").length;
-    map.inprogress = base.filter((x) => x.status === "Counting In-Progress").length;
-    map.awaiting = base.filter((x) => x.status === "Awaiting Approval").length;
-    map.approved = base.filter((x) => x.status === "Approved").length;
-    map.posted = base.filter((x) => x.status === "Posted").length;
-    map.cancelled = base.filter((x) => x.status === "Cancelled").length;
-    return map;
-  }, [data]);
-
-  /** Quick stats (based on filteredData like your GRN page note) */
-  const stats = useMemo(() => {
-    const total = filteredData.length;
-    const draft = filteredData.filter((x) => x.status === "Draft").length;
-    const planned = filteredData.filter((x) => x.status === "Planned").length;
-    const inProgress = filteredData.filter((x) => x.status === "Counting In-Progress").length;
-    const awaiting = filteredData.filter((x) => x.status === "Awaiting Approval").length;
-    const approved = filteredData.filter((x) => x.status === "Approved").length;
-    const posted = filteredData.filter((x) => x.status === "Posted").length;
-    const cancelled = filteredData.filter((x) => x.status === "Cancelled").length;
-
-    const avgAccuracy =
-      total > 0
-        ? Math.round(
-            (filteredData.reduce((s, x) => s + (Number(x.accuracyPct) || 0), 0) / total) * 100
-          ) / 100
-        : 0;
-
-    const varianceTotal = filteredData.reduce((s, x) => s + (Number(x.varianceQty) || 0), 0);
-
-    return {
-      total,
-      draft,
-      planned,
-      inProgress,
-      awaiting,
-      approved,
-      posted,
-      cancelled,
-      avgAccuracy,
-      varianceTotal,
-    };
-  }, [filteredData]);
-
-  /** Actions (Draft clear, Cancel, Approve, Post) */
-  const onView = (ccNo: string) => alert(`View ${ccNo} (demo)`);
-  const onEdit = (ccNo: string) => alert(`Edit ${ccNo} (demo)`);
-  const onClearDraft = (ccNo: string) => {
-    const ok = confirm(`Clear draft ${ccNo}? This cannot be undone.`);
-    if (!ok) return;
-    setData((prev) => prev.filter((x) => x.ccNo !== ccNo));
-  };
-  const onCancel = (ccNo: string) => {
-    const ok = confirm(`Cancel ${ccNo}?`);
-    if (!ok) return;
-    setData((prev) =>
-      prev.map((x) => (x.ccNo === ccNo ? { ...x, status: "Cancelled" } : x))
-    );
-  };
-  const onApprove = (ccNo: string) => {
-    const ok = confirm(`Approve ${ccNo}?`);
-    if (!ok) return;
-    setData((prev) =>
-      prev.map((x) => (x.ccNo === ccNo ? { ...x, status: "Approved" } : x))
-    );
-  };
-  const onPost = (ccNo: string) => {
-    const ok = confirm(`Post ${ccNo}? (Final step)`);
-    if (!ok) return;
-    setData((prev) =>
-      prev.map((x) => (x.ccNo === ccNo ? { ...x, status: "Posted" } : x))
-    );
-  };
-
-  /** Export (same style as your PO/GRN list) */
-  const exportToCSV = () => {
-    const header = [
-      "CC No",
-      "Created On",
-      "Warehouse",
-      "Type",
-      "Method",
-      "Scope Type",
-      "Scope Value",
-      "Scheduled On",
-      "Status",
-      "SKU Count",
-      "Variance Qty",
-      "Accuracy %",
-      "Assigned",
-    ];
-    const rows = filteredData.map((r) =>
-      [
-        r.ccNo,
-        r.createdOn,
-        r.warehouse,
-        r.type,
-        r.method,
-        r.scopeType,
-        r.scopeValue,
-        r.scheduledOn,
-        r.status,
-        r.skuCount,
-        r.varianceQty,
-        r.accuracyPct,
-        (r.assigned || []).join(" | "),
-      ]
-        .map((x) => `"${String(x ?? "").replace(/"/g, '""')}"`)
-        .join(",")
-    );
-    const csv = [header.join(","), ...rows].join("\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
-    link.download = "cycle-count-list.csv";
-    link.click();
-  };
+  const me = base.data?.me;
+  const options = base.data?.options;
+  const shown = plans.data || plans.lastData;
+  const rows = shown?.data || [];
+  const summary = shown?.summary;
+  const paging = shown?.pagination;
+  const totalPages = Math.max(paging?.totalPages || 1, 1);
 
   const resetFilters = () => {
+    setStatus("");
+    setSearchText("");
     setSearch("");
-    setWarehouseFilter("All");
-    setStatusFilter("All");
-    setScheduledFrom("");
-    setScheduledTo("");
-    setCurrentPage(1);
+    setWarehouseId("");
+    setCountType("");
+    setDateFrom("");
+    setDateTo("");
+    setPage(1);
   };
 
-  const statusPill = (s: string) =>
-    classNames(
-      "rounded-full px-3 py-1 text-xs font-semibold",
-      s === "Posted" && "bg-green-100 text-green-700",
-      s === "Approved" && "bg-green-100 text-green-700",
-      s === "Awaiting Approval" && "bg-purple-100 text-purple-700",
-      s === "Counting In-Progress" && "bg-amber-100 text-amber-800",
-      s === "Planned" && "bg-blue-100 text-blue-700",
-      s === "Cancelled" && "bg-gray-200 text-gray-700",
-      s === "Draft" && "bg-gray-100 text-gray-700 dark:bg-white/10 dark:text-gray-200"
-    );
+  const changeFilter = (setter: (value: string) => void) => (event: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
+    setter(event.target.value);
+    setPage(1);
+  };
+
+  const openAction = (kind: "release" | "delete" | "close", plan: CcPlanListRow) => {
+    setActionError(null);
+    setPending({ kind, plan });
+  };
+
+  const runAction = async (remarks: string) => {
+    if (!pending) return;
+    setBusy(true);
+    setActionError(null);
+    try {
+      const { plan, kind } = pending;
+      const result =
+        kind === "release"
+          ? await ccApi.releasePlan(plan.cycle_count_id)
+          : kind === "delete"
+            ? await ccApi.deletePlan(plan.cycle_count_id)
+            : await ccApi.closePlan(plan.cycle_count_id, remarks);
+      setPending(null);
+      showToast("success", result.message);
+      plans.reload();
+    } catch (error) {
+      setActionError(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const exportCsv = async () => {
+    setExporting(true);
+    try {
+      const all: CcPlanListRow[] = [];
+      let exportPage = 1;
+      let pages = 1;
+      do {
+        const result = await ccApi.plans({ ...filters, status, page: exportPage, limit: EXPORT_PAGE_SIZE });
+        all.push(...result.data);
+        pages = result.pagination.totalPages;
+        exportPage += 1;
+      } while (exportPage <= pages);
+
+      const header = ["Plan No", "Type", "Warehouse", "Plan Date", "Status", "Approval", "Count Mode", "Lines", "Counted", "Variance Lines", "Net Variance Value", "Counters", "Created By"];
+      const lines = all.map((plan) =>
+        [
+          plan.count_number,
+          countTypeLabel(plan.count_type),
+          `${plan.warehouse_code} - ${plan.warehouse_name}`,
+          plan.plan_date,
+          plan.count_status,
+          plan.approval_status,
+          plan.count_mode,
+          plan.line_count,
+          plan.counted_lines,
+          plan.variance_lines,
+          plan.net_variance_value,
+          plan.counters,
+          plan.created_by_name,
+        ]
+          .map(csvCell)
+          .join(",")
+      );
+      const blob = new Blob([`\uFEFF${[header.map(csvCell).join(","), ...lines].join("\r\n")}`], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `count-plans-${new Date().toISOString().slice(0, 10)}.csv`;
+      link.click();
+      URL.revokeObjectURL(url);
+      showToast("success", `Exported ${all.length} plan(s).`);
+    } catch (error) {
+      showToast("error", errorMessage(error));
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const confirmProps = (() => {
+    if (!pending) return null;
+    const { kind, plan } = pending;
+    if (kind === "release") {
+      return {
+        title: `Release ${plan.count_number}?`,
+        message: "Releasing locks the scope and creates the count lines from current stock. The plan can no longer be edited.",
+        confirmLabel: "Release plan",
+        tone: "blue" as const,
+      };
+    }
+    if (kind === "delete") {
+      return {
+        title: `Delete draft ${plan.count_number}?`,
+        message: "The draft and its scope are removed. Its history entry is kept.",
+        confirmLabel: "Delete draft",
+        tone: "red" as const,
+      };
+    }
+    const remarks: ConfirmRemarks = {
+      label: "Reason for closing",
+      required: plan.count_status !== "Posted",
+      placeholder: plan.count_status === "Posted" ? "Optional note" : "Why is this plan closed without posting?",
+    };
+    return {
+      title: `Close ${plan.count_number}?`,
+      message:
+        plan.count_status === "Posted"
+          ? "The plan is posted. Closing makes it read-only."
+          : "This plan is not posted. Closing stops all open counting tasks and no stock is adjusted.",
+      confirmLabel: "Close plan",
+      tone: "red" as const,
+      remarks,
+    };
+  })();
 
   return (
     <div className="space-y-4">
       <PageBreadcrumb pageTitle="Cycle Count" />
 
       <div className="min-h-screen rounded-2xl border border-gray-200 bg-white p-6 dark:border-gray-800 dark:bg-gray-900">
-        {/* Header (GRN model) */}
-        <div className="mb-5 flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+        <div className="mb-5 flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
           <div>
-            <h2 className="text-2xl font-semibold text-gray-800 dark:text-white">
-              Cycle Count List
-            </h2>
-            <p className="text-sm text-gray-500 dark:text-gray-300">
-              Draft → Planned → Counting In-Progress → Awaiting Approval → Approved → Posted / Cancelled.
-              (Filters apply to stats + export)
+            <h2 className="text-2xl font-semibold text-gray-800 dark:text-white">Count Plan List</h2>
+            <p className="mt-1 text-sm text-gray-500 dark:text-gray-300">
+              {options ? options.planStatuses.join(" → ") : "Loading workflow..."}
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              onClick={() => router.push("/NewCCPForm")}
-              className="active:scale-95 rounded-xl px-5 py-2.5 text-sm font-semibold text-white shadow-md transition-all duration-200"
-              style={{ backgroundColor: FORTUNA_SECONDARY_BLUE }}
-            >
-              + Create Cycle Count
+            {me?.permissions.manage && (
+              <button type="button" className={btnBlue} onClick={() => router.push("/NewCCPForm")}>
+                <Plus size={16} /> Create Count Plan
+              </button>
+            )}
+            <button type="button" className={btnRed} onClick={exportCsv} disabled={exporting || !rows.length}>
+              <Download size={16} /> {exporting ? "Exporting..." : "Export CSV"}
             </button>
-
-            <button
-              onClick={exportToCSV}
-              className="bg-rose-600 hover:bg-rose-700 active:scale-95 rounded-xl px-5 py-2.5 text-sm font-semibold text-white shadow-md transition-all duration-200"
-            >
-              Export to Excel
+            <button type="button" className={btnOutline} onClick={plans.reload} disabled={!base.data}>
+              <RefreshCw size={16} className={cx(plans.loading && "animate-spin")} /> Refresh
             </button>
-
-            <button
-              onClick={resetFilters}
-              className="active:scale-95 rounded-xl border border-gray-200 bg-white px-5 py-2.5 text-sm font-semibold text-gray-700 shadow-md transition-all duration-200 hover:bg-gray-50 dark:border-gray-800 dark:bg-gray-950 dark:text-gray-200 dark:hover:bg-white/5"
-            >
-              Reset Filters
+            <button type="button" className={btnOutline} onClick={resetFilters}>
+              <RotateCcw size={16} /> Reset Filters
             </button>
+            {me?.permissions.settings && options && (
+              <button type="button" className={btnOutline} onClick={() => setSettingsOpen(true)}>
+                <Settings size={16} /> Settings
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Tabs (GRN model) */}
-        <div className="mb-4 flex flex-wrap gap-2">
-          {TABS.map((t) => (
-            <TabBtn
-              key={t.key}
-              active={activeTab === t.key}
-              color={t.key === "drafts" ? FORTUNA_PRIMARY_RED : FORTUNA_SECONDARY_BLUE}
-              onClick={() => {
-                setActiveTab(t.key);
-                setCurrentPage(1);
-                setStatusFilter("All"); // like GRN style
-              }}
-              label={
-                <>
-                  {t.label}
-                  <span className="ml-2 rounded-full bg-white/20 px-2 py-0.5 text-xs font-bold text-white">
-                    {badgeCount[t.key]}
-                  </span>
-                </>
-              }
-            />
-          ))}
-        </div>
+        {base.error && <ErrorBanner message={base.error} onRetry={base.reload} />}
 
-        <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
-          {/* Left: list table */}
-          <div className="xl:col-span-9">
-            {/* Filters row like GRN screenshot */}
+        {options && (
+          <div className="mb-4 flex flex-wrap gap-2" role="tablist">
+            {[{ key: "", label: "All", count: summary?.total }, ...options.planStatuses.map((s) => ({ key: s, label: s, count: summary?.byStatus[s] }))].map((tab) => {
+              const active = status === tab.key;
+              return (
+                <button
+                  key={tab.label}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => {
+                    setStatus(tab.key);
+                    setPage(1);
+                  }}
+                  className={cx(
+                    "rounded-xl px-4 py-2 text-sm font-semibold transition active:scale-95",
+                    active
+                      ? "bg-blue-light-500 text-white shadow"
+                      : "border border-gray-200 bg-white text-gray-700 hover:bg-gray-50 dark:border-gray-800 dark:bg-gray-950 dark:text-gray-200 dark:hover:bg-white/5"
+                  )}
+                >
+                  {tab.label}
+                  <span className={cx("ml-2 rounded-full px-2 py-0.5 text-xs font-bold", active ? "bg-white/20 text-white" : "bg-gray-100 text-gray-600 dark:bg-white/10 dark:text-gray-300")}>
+                    {tab.count ?? "-"}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-6 2xl:grid-cols-12">
+          <div className="min-w-0 2xl:col-span-9">
             <div className="mb-4 grid grid-cols-1 gap-4 md:grid-cols-12">
               <div className="md:col-span-6">
-                <label className="text-sm font-semibold text-gray-700 dark:text-gray-200">
-                  Search
-                </label>
-                <input
-                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm shadow-sm dark:border-gray-800 dark:bg-gray-950 dark:text-white"
-                  placeholder="Search CC No / Warehouse / Scope / Assigned / Status"
-                  value={search}
-                  onChange={(e) => {
-                    setSearch(e.target.value);
-                    setCurrentPage(1);
-                  }}
-                />
+                <label className={labelCls} htmlFor="cc-search">Search</label>
+                <div className="relative">
+                  <Search size={16} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+                  <input id="cc-search" className={cx(inputCls, "pl-9")} placeholder="Plan number or warehouse" value={searchText} maxLength={100} onChange={(event) => setSearchText(event.target.value)} />
+                </div>
               </div>
-
               <div className="md:col-span-3">
-                <label className="text-sm font-semibold text-gray-700 dark:text-gray-200">
-                  Warehouse
-                </label>
-                <select
-                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm shadow-sm dark:border-gray-800 dark:bg-gray-950 dark:text-white"
-                  value={warehouseFilter}
-                  onChange={(e) => {
-                    setWarehouseFilter(e.target.value);
-                    setCurrentPage(1);
-                  }}
-                >
-                  <option value="All">All</option>
-                  <option value="WH-001">WH-001</option>
-                  <option value="WH-002">WH-002</option>
-                  <option value="WH-003">WH-003</option>
-                </select>
-              </div>
-
-              <div className="md:col-span-3">
-                <label className="text-sm font-semibold text-gray-700 dark:text-gray-200">
-                  Status
-                </label>
-                <select
-                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm shadow-sm dark:border-gray-800 dark:bg-gray-950 dark:text-white"
-                  value={statusFilter}
-                  onChange={(e) => {
-                    setStatusFilter(e.target.value);
-                    setCurrentPage(1);
-                  }}
-                >
-                  <option value="All">All</option>
-                  {CC_STATUS.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
+                <label className={labelCls} htmlFor="cc-warehouse">Warehouse</label>
+                <select id="cc-warehouse" className={inputCls} value={warehouseId} onChange={changeFilter(setWarehouseId)}>
+                  <option value="">All warehouses</option>
+                  {base.data?.warehouses.map((w) => (
+                    <option key={w.warehouse_id} value={w.warehouse_id}>
+                      {w.warehouse_code} - {w.warehouse_name}
                     </option>
                   ))}
                 </select>
               </div>
-
               <div className="md:col-span-3">
-                <label className="text-sm font-semibold text-gray-700 dark:text-gray-200">
-                  Scheduled From
-                </label>
-                <input
-                  type="date"
-                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm shadow-sm dark:border-gray-800 dark:bg-gray-950 dark:text-white"
-                  value={scheduledFrom}
-                  onChange={(e) => {
-                    setScheduledFrom(e.target.value);
-                    setCurrentPage(1);
-                  }}
-                />
+                <label className={labelCls} htmlFor="cc-type">Plan type</label>
+                <select id="cc-type" className={inputCls} value={countType} onChange={changeFilter(setCountType)}>
+                  <option value="">All types</option>
+                  {options?.countTypes.map((type) => (
+                    <option key={type} value={type}>{countTypeLabel(type)}</option>
+                  ))}
+                </select>
               </div>
-
               <div className="md:col-span-3">
-                <label className="text-sm font-semibold text-gray-700 dark:text-gray-200">
-                  Scheduled To
-                </label>
-                <input
-                  type="date"
-                  className="mt-2 w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm shadow-sm dark:border-gray-800 dark:bg-gray-950 dark:text-white"
-                  value={scheduledTo}
-                  onChange={(e) => {
-                    setScheduledTo(e.target.value);
-                    setCurrentPage(1);
-                  }}
-                />
+                <label className={labelCls} htmlFor="cc-from">Plan date from</label>
+                <input id="cc-from" type="date" className={inputCls} value={dateFrom} onChange={changeFilter(setDateFrom)} />
+              </div>
+              <div className="md:col-span-3">
+                <label className={labelCls} htmlFor="cc-to">Plan date to</label>
+                <input id="cc-to" type="date" className={cx(inputCls, dateError && "border-red-400")} value={dateTo} onChange={changeFilter(setDateTo)} />
+                {dateError && <p className="mt-1 text-xs font-medium text-red-600">{dateError}</p>}
               </div>
             </div>
 
-            {/* Table */}
+            {plans.error && (
+              <div className="mb-4">
+                <ErrorBanner message={plans.error} onRetry={plans.reload} />
+              </div>
+            )}
+
             <div className="overflow-x-auto rounded-xl border border-gray-200 dark:border-gray-800">
               <table className="w-full border-collapse text-sm">
                 <thead className="bg-gray-100 dark:bg-gray-800">
                   <tr>
-                    <th className="px-4 py-3 text-left text-rose-700">CC No</th>
-                    <th className="px-4 py-3 text-left text-rose-700">Warehouse</th>
-                    <th className="px-4 py-3 text-left text-rose-700">Type</th>
-                    <th className="px-4 py-3 text-left text-rose-700">Scope</th>
-                    <th className="px-4 py-3 text-left text-rose-700">Scheduled</th>
-                    <th className="px-4 py-3 text-left text-rose-700">Status</th>
-                    <th className="px-4 py-3 text-left text-rose-700">SKUs</th>
-                    <th className="px-4 py-3 text-left text-rose-700">Variance</th>
-                    <th className="px-4 py-3 text-left text-rose-700">Accuracy %</th>
-                    <th className="px-4 py-3 text-left text-rose-700">Assigned</th>
-                    <th className="px-4 py-3 text-left text-rose-700">Actions</th>
+                    {["Plan No", "Warehouse", "Type", "Plan Date", "Status", "Progress", "Variance", "Counters", "Actions"].map((head) => (
+                      <th key={head} className="whitespace-nowrap px-4 py-3 text-left font-semibold text-brand-500 dark:text-brand-300">
+                        {head}
+                      </th>
+                    ))}
                   </tr>
                 </thead>
+                <tbody className="text-gray-700 dark:text-gray-200">
+                  {plans.loading && !rows.length && <SkeletonRows rows={5} cols={9} />}
 
-                <tbody className="dark:text-gray-200">
-                  {paginatedData.map((r) => {
-                    const isDraft = r.status === "Draft";
-                    const isPosted = r.status === "Posted";
-                    const isCancelled = r.status === "Cancelled";
-                    const canEdit = !isPosted && !isCancelled;
-                    const canCancel = !isPosted && !isCancelled;
-                    const canApprove = r.status === "Awaiting Approval";
-                    const canPost = r.status === "Approved";
-
+                  {rows.map((plan) => {
+                    const progress = plan.line_count ? Math.round((plan.counted_lines / plan.line_count) * 100) : 0;
                     return (
-                      <tr
-                        key={r.ccNo}
-                        className="border-b hover:bg-gray-50 dark:border-gray-800 dark:hover:bg-white/5"
-                      >
-                        <td className="px-4 py-3">
-                          <div className="font-semibold">{r.ccNo}</div>
-                          <div className="text-xs text-gray-500 dark:text-gray-300">{r.createdOn}</div>
+                      <tr key={plan.cycle_count_id} className={cx("border-b border-gray-100 hover:bg-gray-50 dark:border-gray-800 dark:hover:bg-white/5", plans.loading && "opacity-60")}>
+                        <td className="whitespace-nowrap px-4 py-3">
+                          <Link href={`/NewCCPForm?mode=view&id=${plan.cycle_count_id}`} className="font-semibold text-blue-light-600 hover:underline dark:text-blue-light-300">
+                            {plan.count_number}
+                          </Link>
+                          <div className="text-xs text-gray-500 dark:text-gray-400">by {plan.created_by_name || "-"}</div>
                         </td>
-
-                        <td className="px-4 py-3 font-semibold text-rose-700">{r.warehouse}</td>
-
                         <td className="px-4 py-3">
-                          <div className="font-semibold text-rose-700">{r.type}</div>
-                          <div className="text-xs text-gray-500 dark:text-gray-300">{r.method}</div>
+                          <div className="whitespace-nowrap font-semibold">{plan.warehouse_code}</div>
+                          <div className="max-w-[180px] truncate text-xs text-gray-500 dark:text-gray-400" title={plan.warehouse_name}>{plan.warehouse_name}</div>
                         </td>
-
-                        <td className="px-4 py-3">
-                          <div className="font-semibold text-rose-700">{r.scopeType}</div>
-                          <div className="text-xs text-gray-500 dark:text-gray-300">{r.scopeValue}</div>
-                        </td>
-
-                        <td className="px-4 py-3 font-semibold text-rose-700">{r.scheduledOn}</td>
-
-                        <td className="px-4 py-3">
-                          <span className={statusPill(r.status)}>{r.status}</span>
-                        </td>
-
-                        <td className="px-4 py-3 font-semibold">{r.skuCount}</td>
-                        <td className="px-4 py-3 font-semibold">{r.varianceQty}</td>
-                        <td className="px-4 py-3 font-semibold">
-                          {Number(r.accuracyPct || 0).toFixed(2)}
-                        </td>
-
-                        <td className="px-4 py-3">
-                          <div className="flex flex-wrap gap-1">
-                            {(r.assigned || []).slice(0, 2).map((u) => (
-                              <span
-                                key={u}
-                                className="rounded-full bg-blue-100 px-2.5 py-1 text-xs font-semibold text-blue-700"
-                              >
-                                {u}
-                              </span>
-                            ))}
-                            {(r.assigned || []).length > 2 && (
-                              <span className="rounded-full bg-gray-100 px-2.5 py-1 text-xs font-semibold text-gray-700">
-                                +{(r.assigned || []).length - 2}
-                              </span>
-                            )}
+                        <td className="whitespace-nowrap px-4 py-3">
+                          <div className="font-semibold">{countTypeLabel(plan.count_type)}</div>
+                          <div className="text-xs text-gray-500 dark:text-gray-400">
+                            {plan.count_mode}
+                            {plan.frequency ? ` · ${plan.frequency}` : ""}
                           </div>
                         </td>
-
-                        <td className="px-4 py-3 whitespace-nowrap space-x-3">
-                          <button
-                            className="font-semibold text-blue-600 hover:underline"
-                            onClick={() => onView(r.ccNo)}
-                          >
-                            View
-                          </button>
-
-                          {canEdit && (
-                            <button
-                              className="font-semibold hover:underline"
-                              style={{ color: FORTUNA_PRIMARY_RED }}
-                              onClick={() => onEdit(r.ccNo)}
-                            >
-                              Edit
-                            </button>
+                        <td className="whitespace-nowrap px-4 py-3">{formatDate(plan.plan_date)}</td>
+                        <td className="px-4 py-3">
+                          <div className="flex flex-col items-start gap-1">
+                            <PlanStatusBadge status={plan.count_status} />
+                            {plan.approval_status && plan.approval_status !== "Approved" && <ApprovalBadge status={plan.approval_status} />}
+                          </div>
+                        </td>
+                        <td className="min-w-[140px] px-4 py-3">
+                          {plan.count_status === "Draft" ? (
+                            <span className="text-xs text-gray-500 dark:text-gray-400">Not released</span>
+                          ) : (
+                            <>
+                              <div className="text-xs font-semibold">
+                                {plan.counted_lines} / {plan.line_count} lines
+                              </div>
+                              <div className="mt-1 h-1.5 w-full rounded-full bg-gray-200 dark:bg-white/10">
+                                <div className="h-1.5 rounded-full bg-blue-light-500" style={{ width: `${progress}%` }} />
+                              </div>
+                            </>
                           )}
-
-                          {/* Draft-only: Clear Draft (like your requirement) */}
-                          {isDraft && (
-                            <button
-                              className="font-semibold text-rose-600 hover:underline"
-                              onClick={() => onClearDraft(r.ccNo)}
-                            >
-                              Clear Draft
-                            </button>
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-3">
+                          {plan.variance_lines === null ? (
+                            <span className="text-xs text-gray-500 dark:text-gray-400">Hidden (blind count)</span>
+                          ) : plan.variance_lines ? (
+                            <>
+                              <div className="font-semibold">{plan.variance_lines} line(s)</div>
+                              <div className={cx("text-xs", (plan.net_variance_value || 0) < 0 ? "text-red-600 dark:text-red-400" : "text-emerald-600 dark:text-emerald-400")}>
+                                {formatMoney(plan.net_variance_value)}
+                              </div>
+                            </>
+                          ) : (
+                            <span className="text-xs text-gray-500 dark:text-gray-400">None</span>
                           )}
-
-                          {/* Awaiting Approval: Approve */}
-                          {canApprove && (
-                            <button
-                              className="font-semibold hover:underline"
-                              style={{ color: FORTUNA_SECONDARY_BLUE }}
-                              onClick={() => onApprove(r.ccNo)}
-                            >
-                              Approve
-                            </button>
-                          )}
-
-                          {/* Approved: Post */}
-                          {canPost && (
-                            <button
-                              className="font-semibold hover:underline text-emerald-700"
-                              onClick={() => onPost(r.ccNo)}
-                            >
-                              Post
-                            </button>
-                          )}
-
-                          {/* Cancel for eligible rows */}
-                          {canCancel && (
-                            <button
-                              className="font-semibold text-gray-700 hover:underline"
-                              onClick={() => onCancel(r.ccNo)}
-                            >
-                              Cancel
-                            </button>
-                          )}
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-3">
+                          <div className="font-semibold">{plan.counters}</div>
+                          {plan.open_tasks > 0 && <div className="text-xs text-amber-600 dark:text-amber-400">{plan.open_tasks} open</div>}
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-3">
+                          <div className="flex flex-wrap gap-x-3 gap-y-1">
+                            <Link href={`/NewCCPForm?mode=view&id=${plan.cycle_count_id}`} className={cx(linkBtn, "text-blue-light-600 dark:text-blue-light-300")}>
+                              View
+                            </Link>
+                            {plan.actions.edit && (
+                              <Link href={`/NewCCPForm?mode=edit&id=${plan.cycle_count_id}`} className={cx(linkBtn, "text-brand-500")}>
+                                Edit
+                              </Link>
+                            )}
+                            {plan.actions.release && (
+                              <button type="button" className={cx(linkBtn, "text-emerald-700 dark:text-emerald-400")} onClick={() => openAction("release", plan)}>
+                                Release
+                              </button>
+                            )}
+                            {plan.actions.assign && (
+                              <Link href={`/CCPAssignment?id=${plan.cycle_count_id}`} className={cx(linkBtn, "text-indigo-600 dark:text-indigo-300")}>
+                                Assign
+                              </Link>
+                            )}
+                            {plan.actions.delete && (
+                              <button type="button" className={cx(linkBtn, "text-red-600 dark:text-red-400")} onClick={() => openAction("delete", plan)}>
+                                Delete
+                              </button>
+                            )}
+                            {plan.actions.close && (
+                              <button type="button" className={cx(linkBtn, "text-gray-600 dark:text-gray-300")} onClick={() => openAction("close", plan)}>
+                                Close
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );
                   })}
 
-                  {paginatedData.length === 0 && (
+                  {!plans.loading && !plans.error && base.data && rows.length === 0 && (
                     <tr>
-                      <td
-                        className="px-4 py-10 text-center text-sm text-gray-500 dark:text-gray-300"
-                        colSpan={11}
-                      >
-                        No records found for current filters.
+                      <td colSpan={9} className="px-4 py-12 text-center text-sm text-gray-500 dark:text-gray-400">
+                        No count plans match these filters.
+                        {me?.permissions.manage && (
+                          <>
+                            {" "}
+                            <Link href="/NewCCPForm" className="font-semibold text-blue-light-600 hover:underline">
+                              Create one
+                            </Link>
+                            .
+                          </>
+                        )}
                       </td>
                     </tr>
                   )}
@@ -657,149 +462,106 @@ export default function CycleCountListPage() {
               </table>
             </div>
 
-            {/* Bottom Controls (same like your PO list) */}
-            <div className="mt-6 flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-              <div className="text-sm text-gray-500 dark:text-gray-300">
-                {filteredData.length > 0 ? (
-                  <>
-                    Showing {(pageSafe - 1) * itemsPerPage + 1} to{" "}
-                    {Math.min(pageSafe * itemsPerPage, filteredData.length)} of{" "}
-                    {filteredData.length} entries
-                  </>
-                ) : (
-                  <>Showing 0 entries</>
-                )}
+            <div className="mt-6 flex flex-col gap-4 text-sm md:flex-row md:items-center md:justify-between">
+              <div className="text-gray-500 dark:text-gray-300">
+                {paging && paging.total > 0
+                  ? `Showing ${(paging.page - 1) * paging.limit + 1} to ${Math.min(paging.page * paging.limit, paging.total)} of ${paging.total} plans`
+                  : "Showing 0 plans"}
               </div>
-
-              <div className="flex items-center gap-2 text-sm dark:text-gray-200">
-                <span>Records per page:</span>
+              <div className="flex items-center gap-2 dark:text-gray-200">
+                <label htmlFor="cc-limit">Records per page:</label>
                 <select
-                  value={itemsPerPage}
-                  onChange={(e) => {
-                    setItemsPerPage(Number(e.target.value));
-                    setCurrentPage(1);
+                  id="cc-limit"
+                  value={limit}
+                  onChange={(event) => {
+                    setLimit(Number(event.target.value));
+                    setPage(1);
                   }}
-                  className="rounded-md border px-2 py-1 text-sm dark:border-gray-700 dark:bg-gray-900"
+                  className="rounded-md border border-gray-200 px-2 py-1 text-sm dark:border-gray-700 dark:bg-gray-900"
                 >
-                  <option value={5}>5</option>
-                  <option value={10}>10</option>
-                  <option value={25}>25</option>
-                  <option value={50}>50</option>
+                  {PAGE_SIZES.map((size) => (
+                    <option key={size} value={size}>{size}</option>
+                  ))}
                 </select>
               </div>
-
-              <div className="flex gap-2">
-                <button
-                  disabled={pageSafe === 1}
-                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                  className="rounded-md border px-3 py-1 text-sm disabled:opacity-50 dark:border-gray-700"
-                >
+              <div className="flex items-center gap-2 dark:text-gray-200">
+                <button type="button" disabled={page <= 1 || plans.loading} onClick={() => setPage((p) => Math.max(1, p - 1))} className="rounded-md border border-gray-200 px-3 py-1 disabled:opacity-50 dark:border-gray-700">
                   Previous
                 </button>
-
-                <button
-                  disabled={pageSafe === totalPages || totalPages === 0}
-                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                  className="rounded-md border px-3 py-1 text-sm disabled:opacity-50 dark:border-gray-700"
-                >
+                <span>
+                  Page {Math.min(page, totalPages)} of {totalPages}
+                </span>
+                <button type="button" disabled={page >= totalPages || plans.loading} onClick={() => setPage((p) => p + 1)} className="rounded-md border border-gray-200 px-3 py-1 disabled:opacity-50 dark:border-gray-700">
                   Next
                 </button>
               </div>
             </div>
           </div>
 
-          {/* Right: Quick Stats card (GRN model) */}
-          <div className="xl:col-span-3">
+          <div className="2xl:col-span-3">
             <div className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm dark:border-gray-800 dark:bg-gray-950">
               <div className="flex items-center justify-between">
-                <h3 className="text-base font-semibold text-gray-800 dark:text-white">
-                  Quick Stats
-                </h3>
-                <span className="h-2 w-2 rounded-full" style={{ backgroundColor: FORTUNA_PRIMARY_RED }} />
+                <h3 className="text-base font-semibold text-gray-800 dark:text-white">Quick Stats</h3>
+                <span className="h-2 w-2 rounded-full bg-brand-500" />
               </div>
-
               <div className="mt-4 space-y-3 text-sm dark:text-gray-200">
-                <StatRow label="Total Records" value={stats.total} />
-                <StatRow label="Draft" value={stats.draft} badge="gray" />
-                <StatRow label="Planned" value={stats.planned} badge="blue" />
-                <StatRow label="In-Progress" value={stats.inProgress} badge="amber" />
-                <StatRow label="Awaiting Approval" value={stats.awaiting} badge="purple" />
-                <StatRow label="Approved" value={stats.approved} badge="green" />
-                <StatRow label="Posted" value={stats.posted} badge="green" />
-                <StatRow label="Cancelled" value={stats.cancelled} badge="gray" />
-
-                <div className="my-3 border-t dark:border-gray-800" />
-                <StatRow label="Avg Accuracy %" value={stats.avgAccuracy} badge="blue" />
-                <StatRow label="Total Variance Qty" value={stats.varianceTotal} badge="amber" />
+                <div className="flex items-center justify-between">
+                  <span className="text-gray-600 dark:text-gray-300">Total plans</span>
+                  <span className="rounded-full bg-gray-100 px-2.5 py-1 text-xs font-semibold dark:bg-white/10">{summary?.total ?? "-"}</span>
+                </div>
+                {options?.planStatuses.map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => {
+                      setStatus(s);
+                      setPage(1);
+                    }}
+                    className="flex w-full items-center justify-between rounded-lg text-left hover:bg-gray-50 dark:hover:bg-white/5"
+                  >
+                    <PlanStatusBadge status={s} />
+                    <span className="font-semibold">{summary?.byStatus[s] ?? "-"}</span>
+                  </button>
+                ))}
               </div>
-
               <div className="mt-5 rounded-xl border border-gray-200 bg-gray-50 p-3 text-xs text-gray-600 dark:border-gray-800 dark:bg-white/5 dark:text-gray-300">
-                <span className="font-semibold">Tip:</span> Filters apply to stats + export.
+                Counts follow the filters (warehouse, type, dates, search).
               </div>
-
-              <div className="mt-3 rounded-xl border border-gray-200 bg-gray-50 p-3 text-xs text-gray-600 dark:border-gray-800 dark:bg-white/5 dark:text-gray-300">
-                <span className="font-semibold">Drafts tab:</span> Edit / Clear Draft only. <br />
-                <span className="font-semibold">Awaiting Approval:</span> Approve enabled. <br />
-                <span className="font-semibold">Approved:</span> Post enabled.
-              </div>
+              {me && (
+                <div className="mt-3 rounded-xl border border-gray-200 bg-gray-50 p-3 text-xs text-gray-600 dark:border-gray-800 dark:bg-white/5 dark:text-gray-300">
+                  Signed in as <span className="font-semibold">{me.name}</span> ({me.role}).
+                  {!me.permissions.manage && " You can view plans; creating and changing plans needs a manager role."}
+                </div>
+              )}
             </div>
           </div>
         </div>
       </div>
-    </div>
-  );
-}
 
-/** Small components */
-function TabBtn({
-  active,
-  onClick,
-  label,
-  color,
-}: {
-  active: boolean;
-  onClick: () => void;
-  label: React.ReactNode;
-  color: string;
-}) {
-
-  
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={classNames(
-        "rounded-xl px-4 py-2 text-sm font-semibold transition active:scale-95",
-        active
-          ? "text-white shadow"
-          : "border border-gray-200 bg-white text-gray-700 hover:bg-gray-50 dark:border-gray-800 dark:bg-gray-950 dark:text-gray-200 dark:hover:bg-white/5"
+      {confirmProps && (
+        <ConfirmDialog
+          open
+          busy={busy}
+          error={actionError}
+          onClose={() => setPending(null)}
+          onConfirm={runAction}
+          {...confirmProps}
+        />
       )}
-      style={active ? { backgroundColor: color } : undefined}
-    >
-      {label}
-    </button>
-  );
-}
 
+      {options && (
+        <SettingsDialog
+          open={settingsOpen}
+          countModes={options.countModes}
+          onClose={() => setSettingsOpen(false)}
+          onSaved={(message) => {
+            setSettingsOpen(false);
+            showToast("success", message);
+          }}
+        />
+      )}
 
-function StatRow({ label, value, badge }: { label: string; value: number | string; badge?: "green" | "red" | "amber" | "blue" | "purple" | "gray" }) {
-  return (
-    <div className="flex items-center justify-between">
-      <span className="text-gray-600 dark:text-gray-300">{label}</span>
-      <span
-        className={classNames(
-          "rounded-full px-2.5 py-1 text-xs font-semibold",
-          badge === "green" && "bg-green-100 text-green-700",
-          badge === "red" && "bg-red-100 text-red-600",
-          badge === "amber" && "bg-amber-100 text-amber-800",
-          badge === "blue" && "bg-blue-100 text-blue-700",
-          badge === "purple" && "bg-purple-100 text-purple-700",
-          badge === "gray" && "bg-gray-100 text-gray-700 dark:bg-white/10 dark:text-gray-200",
-          !badge && "bg-gray-100 text-gray-700 dark:bg-white/10 dark:text-gray-200"
-        )}
-      >
-        {String(value)}
-      </span>
+      <Toast toast={toast} onClose={clearToast} />
     </div>
   );
 }

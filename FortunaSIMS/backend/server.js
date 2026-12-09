@@ -1,4 +1,4 @@
-require("dotenv").config();
+require("dotenv").config({ path: [`${__dirname}/.env.local`, `${__dirname}/.env`] });
 
 const express = require("express");
 const cors = require("cors");
@@ -91,6 +91,7 @@ const rfqRoutes = require("./routes/rfqRoutes");
 const purchaseOrderRoutes = require("./routes/purchaseOrderRoutes");
 const asnRoutes = require("./routes/asnRoutes");
 const goodsInwardRoutes = require("./routes/goodsInwardRoutes");
+const cycleCountRoutes = require("./routes/cycleCountRoutes");
 
 // =====================================================
 // API ROUTES
@@ -109,6 +110,7 @@ app.use("/api/rfq", rfqRoutes);
 app.use("/api/purchase-orders", purchaseOrderRoutes);
 app.use("/api/asn", asnRoutes);
 app.use("/api/goods-inward", goodsInwardRoutes);
+app.use("/api/cycle-count", cycleCountRoutes);
 
 // =====================================================
 // HEALTH CHECK
