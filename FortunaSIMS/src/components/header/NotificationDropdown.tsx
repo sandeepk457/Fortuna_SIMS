@@ -2,8 +2,19 @@
 import Image from "next/image";
 import Link from "next/link";
 import React, { useState } from "react";
+import { Bell } from "lucide-react";
 import { Dropdown } from "../ui/dropdown/Dropdown";
 import { DropdownItem } from "../ui/dropdown/DropdownItem";
+import { headerIconBtnCls, headerPanelCls } from "./headerUi";
+
+const notificationItemCls =
+  "group flex gap-3 rounded-xl border-b border-gray-100 p-3 px-4.5 py-3 font-normal transition-[background-color,box-shadow,transform]! duration-200! " +
+  "hover:bg-blue-light-50! hover:shadow-[inset_3px_0_0_var(--color-brand-500)]! motion-reduce:transition-none! " +
+  "dark:border-gray-800 dark:hover:bg-white/[0.06]! dark:hover:shadow-[inset_3px_0_0_var(--color-brand-400)]!";
+
+const notificationAvatarCls =
+  "relative block w-full h-10 shrink-0 rounded-full z-1 max-w-10 ring-2 ring-white shadow-[0_0_0_4px_rgba(0,95,153,0.12)] transition-shadow duration-200 " +
+  "group-hover:shadow-[0_0_0_4px_rgba(0,95,153,0.35)] dark:ring-gray-900 dark:shadow-[0_0_0_4px_rgba(102,170,216,0.15)] dark:group-hover:shadow-[0_0_0_4px_rgba(102,170,216,0.4)]";
 
 export default function NotificationDropdown() {
   const [isOpen, setIsOpen] = useState(false);
@@ -24,18 +35,20 @@ export default function NotificationDropdown() {
   return (
     <div className="relative">
       <button
-        className="relative dropdown-toggle flex items-center justify-center text-gray-500 transition-colors bg-white border border-gray-200 rounded-full hover:text-gray-700 h-11 w-11 hover:bg-gray-100 dark:border-gray-800 dark:bg-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-white"
+        className={`${headerIconBtnCls} dropdown-toggle aria-expanded:border-blue-light-300 aria-expanded:bg-blue-light-50 aria-expanded:text-blue-light-600 dark:aria-expanded:bg-white/10`}
         onClick={handleClick}
+        aria-label="Notifications"
+        aria-expanded={isOpen}
       >
         <span
-          className={`absolute right-0 top-0.5 z-10 h-2 w-2 rounded-full bg-orange-400 ${
+          className={`absolute right-0.5 top-0.5 z-10 h-2.5 w-2.5 rounded-full bg-brand-500 ring-2 ring-white dark:ring-gray-900 ${
             !notifying ? "hidden" : "flex"
           }`}
         >
-          <span className="absolute inline-flex w-full h-full bg-orange-400 rounded-full opacity-75 animate-ping"></span>
+          <span className="absolute inline-flex w-full h-full bg-brand-400 rounded-full opacity-75 motion-safe:animate-ping"></span>
         </span>
         <svg
-          className="fill-current"
+          className="fill-current origin-top transition-transform duration-300 group-hover:rotate-12 motion-reduce:transition-none motion-reduce:group-hover:rotate-0"
           width="20"
           height="20"
           viewBox="0 0 20 20"
@@ -52,15 +65,19 @@ export default function NotificationDropdown() {
       <Dropdown
         isOpen={isOpen}
         onClose={closeDropdown}
-        className="absolute -right-[240px] mt-[17px] flex h-[480px] w-[350px] flex-col rounded-2xl border border-gray-200 bg-white p-3 shadow-theme-lg dark:border-gray-800 dark:bg-gray-dark sm:w-[361px] lg:right-0"
+        className={`absolute -right-[240px]! mt-[17px] flex h-[480px] max-h-[calc(100dvh-10rem)] w-[calc(100vw-1rem)] max-w-[350px] flex-col p-3 before:right-[256px] lg:right-0! lg:max-h-[calc(100dvh-6rem)] lg:max-w-[361px] lg:before:right-4 ${headerPanelCls}`}
       >
         <div className="flex items-center justify-between pb-3 mb-3 border-b border-gray-100 dark:border-gray-700">
-          <h5 className="text-lg font-semibold text-gray-800 dark:text-gray-200">
+          <h5 className="flex items-center gap-2.5 text-lg font-semibold text-gray-800 dark:text-gray-200">
+            <span className="inline-flex h-8 w-8 items-center justify-center rounded-full bg-brand-50 text-brand-500 ring-1 ring-brand-100 dark:bg-brand-500/15 dark:text-brand-300 dark:ring-brand-500/25">
+              <Bell className="h-4 w-4" aria-hidden="true" />
+            </span>
             Notification
           </h5>
           <button
             onClick={toggleDropdown}
-            className="text-gray-500 transition dropdown-toggle dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200"
+            aria-label="Close notifications"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-full text-gray-500 transition dropdown-toggle hover:bg-brand-50 hover:text-brand-600 focus-visible:outline-none focus-visible:shadow-[0_0_0_2px_rgba(200,16,46,0.45)]! dark:text-gray-400 dark:hover:bg-white/10 dark:hover:text-gray-200"
           >
             <svg
               className="fill-current"
@@ -83,9 +100,9 @@ export default function NotificationDropdown() {
           <li>
             <DropdownItem
               onItemClick={closeDropdown}
-              className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
+              className={notificationItemCls}
             >
-              <span className="relative block w-full h-10 rounded-full z-1 max-w-10">
+              <span className={notificationAvatarCls}>
                 <Image
                   width={40}
                   height={40}
@@ -119,9 +136,9 @@ export default function NotificationDropdown() {
           <li>
             <DropdownItem
               onItemClick={closeDropdown}
-              className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
+              className={notificationItemCls}
             >
-              <span className="relative block w-full h-10 rounded-full z-1 max-w-10">
+              <span className={notificationAvatarCls}>
                 <Image
                   width={40}
                   height={40}
@@ -155,10 +172,10 @@ export default function NotificationDropdown() {
           <li>
             <DropdownItem
               onItemClick={closeDropdown}
-              className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
+              className={notificationItemCls}
               href="#"
             >
-              <span className="relative block w-full h-10 rounded-full z-1 max-w-10">
+              <span className={notificationAvatarCls}>
                 <Image
                   width={40}
                   height={40}
@@ -192,10 +209,10 @@ export default function NotificationDropdown() {
           <li>
             <DropdownItem
               onItemClick={closeDropdown}
-              className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
+              className={notificationItemCls}
               href="#"
             >
-              <span className="relative block w-full h-10 rounded-full z-1 max-w-10">
+              <span className={notificationAvatarCls}>
                 <Image
                   width={40}
                   height={40}
@@ -228,10 +245,10 @@ export default function NotificationDropdown() {
 
           <li>
             <DropdownItem
-              className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
+              className={notificationItemCls}
               onItemClick={closeDropdown}
             >
-              <span className="relative block w-full h-10 rounded-full z-1 max-w-10">
+              <span className={notificationAvatarCls}>
                 <Image
                   width={40}
                   height={40}
@@ -265,9 +282,9 @@ export default function NotificationDropdown() {
           <li>
             <DropdownItem
               onItemClick={closeDropdown}
-              className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
+              className={notificationItemCls}
             >
-              <span className="relative block w-full h-10 rounded-full z-1 max-w-10">
+              <span className={notificationAvatarCls}>
                 <Image
                   width={40}
                   height={40}
@@ -301,9 +318,9 @@ export default function NotificationDropdown() {
           <li>
             <DropdownItem
               onItemClick={closeDropdown}
-              className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
+              className={notificationItemCls}
             >
-              <span className="relative block w-full h-10 rounded-full z-1 max-w-10">
+              <span className={notificationAvatarCls}>
                 <Image
                   width={40}
                   height={40}
@@ -337,10 +354,10 @@ export default function NotificationDropdown() {
           <li>
             <DropdownItem
               onItemClick={closeDropdown}
-              className="flex gap-3 rounded-lg border-b border-gray-100 p-3 px-4.5 py-3 hover:bg-gray-100 dark:border-gray-800 dark:hover:bg-white/5"
+              className={notificationItemCls}
               href="#"
             >
-              <span className="relative block w-full h-10 rounded-full z-1 max-w-10">
+              <span className={notificationAvatarCls}>
                 <Image
                   width={40}
                   height={40}
@@ -374,7 +391,7 @@ export default function NotificationDropdown() {
         </ul>
         <Link
           href="/"
-          className="block px-4 py-2 mt-3 text-sm font-medium text-center text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-100 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-400 dark:hover:bg-gray-700"
+          className="block shrink-0 px-4 py-2.5 mt-3 text-sm font-semibold text-center text-blue-light-600 bg-white bg-linear-to-b from-white to-blue-light-25 border border-gray-200 rounded-xl shadow-[inset_0_1px_0_rgba(255,255,255,0.9),0_1px_2px_rgba(16,24,40,0.06)] transition-[color,background-color,border-color,box-shadow,translate]! duration-200! hover:-translate-y-px hover:border-blue-light-300 hover:bg-blue-light-50 hover:from-blue-light-50 hover:to-blue-light-100 hover:text-blue-light-700 hover:shadow-[0_10px_20px_-12px_rgba(0,95,153,0.6)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-light-500/50 motion-reduce:transition-none! motion-reduce:hover:translate-y-0 dark:border-gray-700 dark:bg-gray-800 dark:from-white/[0.06] dark:to-white/[0.02] dark:text-blue-light-300 dark:hover:border-blue-light-400/40 dark:hover:from-white/10 dark:hover:to-white/[0.05] dark:hover:text-white"
         >
           View All Notifications
         </Link>

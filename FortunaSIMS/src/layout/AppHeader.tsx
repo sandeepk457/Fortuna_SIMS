@@ -2,6 +2,7 @@
 import { ThemeToggleButton } from "@/components/common/ThemeToggleButton";
 import NotificationDropdown from "@/components/header/NotificationDropdown";
 import UserDropdown from "@/components/header/UserDropdown";
+import { headerIconBtnCls } from "@/components/header/headerUi";
 import { useSidebar } from "@/context/SidebarContext";
 import Image from "next/image";
 import Link from "next/link";
@@ -52,11 +53,11 @@ const AppHeader: React.FC = () => {
   }, []);
 
   return (
-    <header className="sticky top-0 flex w-full bg-white border-gray-200 z-99999 dark:border-gray-800 dark:bg-gray-900 lg:border-b" >
-      <div className="flex flex-col items-center justify-between grow lg:flex-row lg:px-6">
-        <div className="flex items-center justify-between w-full gap-2 px-3 py-3 border-b border-gray-200 dark:border-gray-800 sm:gap-4 lg:justify-normal lg:border-b-0 lg:px-0 lg:py-4">
+    <header className="sticky top-0 flex w-full bg-white z-99999 dark:bg-gray-900" >
+      <div className="flex min-w-0 flex-col items-center justify-between grow lg:flex-row lg:px-6">
+        <div className="flex min-w-0 items-center justify-between w-full gap-2 px-3 py-3 border-b border-gray-200/80 dark:border-gray-800 sm:gap-4 lg:justify-normal lg:border-b-0 lg:px-0 lg:py-4">
           <button
-            className="items-center justify-center w-10 h-10 text-gray-500 border-gray-200 rounded-lg z-99999 dark:border-gray-800 lg:flex dark:text-gray-400 lg:h-11 lg:w-11 lg:border"
+            className={`${headerIconBtnCls} z-99999`}
             onClick={handleToggle}
             aria-label="Toggle Sidebar"
           >
@@ -94,26 +95,20 @@ const AppHeader: React.FC = () => {
             {/* Cross Icon */}
           </button>
 
-          <Link href="/" className="lg:hidden">
+          <Link href="/" className="shrink-0 rounded-lg transition-opacity hover:opacity-85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-light-500/50 lg:hidden">
             <Image
               width={154}
               height={32}
-              className="dark:hidden"
               src="./images/logo/logo.svg"
-              alt="Logo"
-            />
-            <Image
-              width={154}
-              height={32}
-              className="hidden dark:block"
-              src="./images/logo/logo-dark.svg"
               alt="Logo"
             />
           </Link>
 
           <button
             onClick={toggleApplicationMenu}
-            className="flex items-center justify-center w-10 h-10 text-gray-700 rounded-lg z-99999 hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-gray-800 lg:hidden"
+            aria-label="Toggle application menu"
+            aria-expanded={isApplicationMenuOpen}
+            className={`${headerIconBtnCls} z-99999 aria-expanded:border-blue-light-300 aria-expanded:bg-blue-light-50 aria-expanded:text-blue-light-600 dark:aria-expanded:bg-white/10 lg:hidden`}
           >
             <svg
               width="24"
@@ -131,12 +126,12 @@ const AppHeader: React.FC = () => {
             </svg>
           </button>
 
-          <div className="hidden lg:block">
+          <div className="hidden min-w-0 lg:block lg:w-80 xl:w-[22rem] 2xl:w-[430px]">
             <form>
-              <div className="relative">
+              <div className="group relative">
                 <span className="absolute -translate-y-1/2 left-4 top-1/2 pointer-events-none">
                   <svg
-                    className="fill-gray-500 dark:fill-gray-400"
+                    className="fill-gray-500 transition-colors duration-200 group-focus-within:fill-blue-light-500 dark:fill-gray-400 dark:group-focus-within:fill-blue-light-300"
                     width="20"
                     height="20"
                     viewBox="0 0 20 20"
@@ -155,10 +150,10 @@ const AppHeader: React.FC = () => {
                   ref={inputRef}
                   type="text"
                   placeholder="Search or type command..."
-                  className="dark:bg-dark-900 h-11 w-full rounded-lg border border-gray-200 bg-transparent py-2.5 pl-12 pr-14 text-sm text-gray-800 shadow-theme-xs placeholder:text-gray-400 focus:border-brand-300 focus:outline-hidden focus:ring-3 focus:ring-brand-500/10 dark:border-gray-800 dark:bg-gray-900 dark:bg-white/[0.03] dark:text-white/90 dark:placeholder:text-white/30 dark:focus:border-brand-800 xl:w-[430px]"
+                  className="peer h-11 w-full rounded-xl border border-gray-200 bg-white/80 py-2.5 pl-12 pr-[5.75rem] text-sm text-gray-800 shadow-[inset_0_1px_2px_rgba(16,24,40,0.06)] placeholder:text-gray-400 hover:border-blue-light-300 focus:border-blue-light-400 focus:bg-white focus:outline-hidden focus:shadow-[0_0_0_4px_rgba(0,95,153,0.14),0_10px_24px_-14px_rgba(0,95,153,0.55)]! dark:border-gray-800 dark:bg-white/[0.04] dark:text-white/90 dark:placeholder:text-white/40 dark:hover:border-gray-700 dark:focus:border-blue-light-400 dark:focus:bg-white/[0.07] dark:focus:shadow-[0_0_0_4px_rgba(51,142,203,0.25)]!"
                 />
 
-                <button className="absolute right-2.5 top-1/2 inline-flex -translate-y-1/2 items-center gap-0.5 rounded-lg border border-gray-200 bg-gray-50 px-[7px] py-[4.5px] text-xs -tracking-[0.2px] text-gray-500 dark:border-gray-800 dark:bg-white/[0.03] dark:text-gray-400">
+                <button className="absolute right-2.5 top-1/2 inline-flex -translate-y-1/2 items-center gap-0.5 rounded-lg border border-gray-200 bg-white bg-linear-to-b from-white to-gray-50 px-[7px] py-[4.5px] text-xs font-medium -tracking-[0.2px] text-gray-500 shadow-[0_1px_0_rgba(16,24,40,0.08)] peer-focus:border-blue-light-300 peer-focus:text-blue-light-600 dark:border-gray-800 dark:bg-white/[0.04] dark:from-white/[0.06] dark:to-white/[0.02] dark:text-gray-400 dark:peer-focus:border-blue-light-400/50 dark:peer-focus:text-blue-light-300">
                   <span> ⌘ </span>
                   <span> Search </span>
                 </button>
@@ -180,7 +175,7 @@ const AppHeader: React.FC = () => {
             {/* <!-- Notification Menu Area --> */}
           </div>
           {/* <!-- User Area --> */}
-          <div className="flex items-center gap-3">
+          <div className="flex min-w-0 items-center gap-3">
 
 {/* <span className="text-sm font-semibold text-gray-700 dark:text-white">
 {user?.full_name}
@@ -192,6 +187,10 @@ const AppHeader: React.FC = () => {
     
         </div>
       </div>
+      <span
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 bg-linear-to-r from-brand-500 via-brand-400/60 to-blue-light-500"
+      />
     </header>
   );
 };
