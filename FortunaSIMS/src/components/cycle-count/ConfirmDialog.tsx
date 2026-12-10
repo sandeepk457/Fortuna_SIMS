@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import { Modal } from "@/components/ui/modal";
-import { btnBlue, btnGreen, btnOutline, btnRed, cx, errorTextCls, helperCls, inputCls, labelCls } from "./ui";
+import { btnBlue, btnGreen, btnOutline, btnRed, cx, dialogCls, errorTextCls, helperCls, inputCls, labelCls } from "./ui";
 
 type Tone = "blue" | "red" | "green";
 
@@ -89,7 +89,7 @@ function ConfirmBody({ title, message, confirmLabel, tone = "blue", remarks, bus
 
 export default function ConfirmDialog({ open, onClose, busy, ...rest }: ConfirmDialogProps) {
   return (
-    <Modal isOpen={open} onClose={busy ? () => undefined : onClose} className="mx-4 max-w-lg p-6 sm:p-8">
+    <Modal isOpen={open} onClose={busy ? () => undefined : onClose} className={cx(dialogCls, "max-w-lg")}>
       <ConfirmBody onClose={onClose} busy={busy} {...rest} />
     </Modal>
   );

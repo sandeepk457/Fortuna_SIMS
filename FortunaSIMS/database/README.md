@@ -18,5 +18,8 @@ PostgreSQL 15 or newer (scripts use `UNIQUE NULLS NOT DISTINCT`).
 | Release | Files (run in order) | In master dump |
 |---|---|---|
 | `2026-12-08_cycle-count` | `001_cycle_count_schema.sql`, `002_cycle_count_config.sql` | Yes (08-Dec-2026) |
+| `2026-12-10_cycle-count-assignment` | `001_assignment_freeze.sql` | Yes (10-Dec-2026) |
+| `2026-12-10_cycle-count-assignment` | `002_locked_bins_view.sql` | Yes (10-Dec-2026) |
+| `2026-12-10_cycle-count-assignment` | `003_settings_permissions.sql` | Yes (10-Dec-2026) |
 
 Run one file: `psql -h localhost -U postgres -d fortuna_sims_db -v ON_ERROR_STOP=1 -f <file>`

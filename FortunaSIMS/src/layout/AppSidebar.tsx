@@ -4,6 +4,7 @@ import React, { useState, useCallback } from "react";
 import Link from "next/link";
 import Image from "next/image";
 import { usePathname } from "next/navigation";
+import { ArrowLeftRight, ChartColumn, ClipboardCheck, Database, FileText, Receipt, ShoppingCart, Sparkles, Truck, Undo2, Warehouse } from "lucide-react";
 import { useSidebar } from "../context/SidebarContext";
 import {
   BoxCubeIcon,
@@ -25,7 +26,6 @@ type NavItem = {
 };
 
 /** Fortuna Theme */
-const FORTUNA_PRIMARY_RED = "#C8102E";
 const FORTUNA_SECONDARY_BLUE = "#005F99";
 
 /* ===========================
@@ -43,6 +43,7 @@ const navItems: NavItem[] = [
     subItems: [
       {
         name: "Masters",
+        icon: <Database size={18} />,
         subItems: [
           { name: "Item Master", path: "/ItemMaster" },
           { name: "Warehouse Master", path: "/WarehouseMaster" },
@@ -54,6 +55,7 @@ const navItems: NavItem[] = [
 
       {
         name: "Procurement",
+        icon: <ShoppingCart size={18} />,
         subItems: [
           { name: "Purchase Requisition", path: "/PurchaseRequisitionList" },
           { name: "Request For Quote", path: "/RFQ" },
@@ -65,6 +67,7 @@ const navItems: NavItem[] = [
 
       {
         name: "Sales & Orders",
+        icon: <Receipt size={18} />,
         subItems: [
           { name: "Sales Quotation", path: "/SalesQuotation" },
           { name: "Sales Order (SO)", path: "/salesorder-list" },
@@ -75,12 +78,14 @@ const navItems: NavItem[] = [
 
       {
         name: "Inventory & (WMS)",
+        icon: <Warehouse size={18} />,
         subItems: [
           { name: "ASN List", path: "/asn/list" },
           { name: "Goods Inward / Receive", path: "/GoodsInwardList" },
           { name: "Goods Outward / Issue", path: "/goods-outward" },
           {
             name: "Returns",
+            icon: <Undo2 size={17} />,
             subItems: [
               { name: "Supplier Returns", path: "/SupplierReturns" },
               { name: "Customer Returns", path: "/CustomerReturns" },
@@ -88,6 +93,7 @@ const navItems: NavItem[] = [
           },
           {
   name: "Stock Transfer",
+  icon: <ArrowLeftRight size={17} />,
   subItems: [
     {
       name: "Transfer List",
@@ -115,6 +121,7 @@ const navItems: NavItem[] = [
           { name: "Batch & Serial Tracking", path: "sims/inventory/batch-tracking" },
           {
             name: "Cycle Count & Audit",
+            icon: <ClipboardCheck size={17} />,
             subItems: [
               { name: "CCP List", path: "/CycleCountList" },
               { name: "CCP Assignment", path: "/CCPAssignment" },
@@ -132,6 +139,7 @@ const navItems: NavItem[] = [
 
       {
         name: "Fleet & Logistics",
+        icon: <Truck size={18} />,
         subItems: [
           { name: "Vehicle Master", path: "vehiclemaster" },
           { name: "Driver Master", path: "/drivermaster" },
@@ -145,6 +153,7 @@ const navItems: NavItem[] = [
 
       {
         name: "Fortuna SIMS AI",
+        icon: <Sparkles size={18} />,
         subItems: [
           { name: "Fortuna IntelliAI", path: "/ai-forecasting/demand-forecast" },
           { name: "Demand Forecast", path: "/DemandForecast" },
@@ -156,6 +165,7 @@ const navItems: NavItem[] = [
 
       {
         name: "Analytics & BI",
+        icon: <ChartColumn size={18} />,
         subItems: [
           { name: "Executive Dashboard", path: "sims/bi/executive-dashboard" },
           { name: "Procurement Dashboard", path: "sims/bi/procurement-dashboard" },
@@ -172,6 +182,7 @@ const navItems: NavItem[] = [
 
       {
         name: "Reports",
+        icon: <FileText size={18} />,
         subItems: [
           { name: "Stock Movement Reports", path: "/sims/reports/stock" },
           { name: "Procurement Reports", path: "sims/reports/procurement" },
@@ -239,25 +250,17 @@ const AppSidebar: React.FC = () => {
   // unique stable key
   const buildKey = (parentKey: string, index: number, name: string) => `${parentKey}::${index}::${name}`;
 
-  const btnBase =
-    "flex items-center w-full rounded-xl transition px-3 py-2.5 text-[15px] leading-tight select-none";
-
-  const parentBtn = "bg-white hover:bg-gray-50 dark:bg-gray-900 dark:hover:bg-gray-800";
-
-  const parentBtnOpen = "bg-[#005F99]/10 border border-[#005F99]/20";
-
-  const linkBase = "flex items-center w-full rounded-xl transition px-3 py-2.5 text-[15px] leading-tight";
-
-  const inactiveLink = "text-[#C8102E] hover:bg-gray-50 dark:hover:bg-gray-800";
+  const hasActive = (item: NavItem): boolean => isActive(item.path) || !!item.subItems?.some(hasActive);
 
   const renderItems = (items: NavItem[], parentKey = "root", level = 0) => {
     return (
-      <ul className={level === 0 ? "space-y-2" : "space-y-2"}>
+      <ul className={level === 0 ? "space-y-1" : "space-y-0.5"}>
         {items.map((item, idx) => {
           const key = buildKey(parentKey, idx, item.name);
           const isOpen = openMenus.includes(key);
 
-          const padLeft = level === 0 ? "pl-1" : level === 1 ? "pl-2" : "pl-3";
+          const itemCls = ["fortuna-nav-item", "pl-2.5", level > 0 ? "fortuna-nav-child" : "", showText ? "" : "justify-center"];
+          const icon = item.icon ? <span className={`fortuna-nav-icon ${showText ? "mr-3" : ""}`}>{item.icon}</span> : null;
 
           if (item.subItems) {
             return (
@@ -265,32 +268,28 @@ const AppSidebar: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => toggleMenu(key)}
-                  className={[btnBase, padLeft, parentBtn, isOpen ? parentBtnOpen : ""].join(" ")}
-                  style={{ color: FORTUNA_PRIMARY_RED }}
+                  aria-expanded={isOpen}
+                  aria-label={showText ? undefined : item.name}
+                  className={[...itemCls, isOpen ? "fortuna-nav-open" : "", hasActive(item) ? "fortuna-nav-trail" : ""].join(" ")}
                 >
-                  {item.icon ? <span className="mr-3 shrink-0">{item.icon}</span> : null}
+                  {icon}
 
                   {showText ? (
                     <>
-                      <span className="flex-1 text-left truncate">{item.name}</span>
-                      <ChevronDownIcon
-                        className={`w-4 h-4 shrink-0 transition-transform ${isOpen ? "rotate-180" : ""}`}
-                        style={{ color: FORTUNA_PRIMARY_RED }}
-                      />
+                      <span className={`fortuna-nav-label min-w-0 flex-1 text-left ${level > 0 ? "line-clamp-2 leading-tight" : "truncate"}`} title={item.name}>
+                        {item.name}
+                      </span>
+                      <ChevronDownIcon className={`fortuna-nav-chevron ml-2 w-4 h-4 shrink-0 ${isOpen ? "rotate-180" : ""}`} />
                     </>
                   ) : null}
                 </button>
 
-                {isOpen && showText ? (
-                  <div className="mt-2 pl-2 pr-2">
-                    <div
-                      className="w-full rounded-2xl border overflow-hidden"
-                      style={{
-                        borderColor: "rgba(0,95,153,0.25)",
-                        backgroundColor: "rgba(0,95,153,0.06)",
-                      }}
-                    >
-                      <div className="p-2">{renderItems(item.subItems, key, level + 1)}</div>
+                {showText ? (
+                  <div className={`fortuna-nav-sub ${isOpen ? "fortuna-nav-sub-open" : ""} ${level > 0 ? "pl-3" : "pl-6"}`} inert={!isOpen}>
+                    <div>
+                      <div className="fortuna-nav-panel mt-1">
+                        <div className="p-1">{renderItems(item.subItems, key, level + 1)}</div>
+                      </div>
                     </div>
                   </div>
                 ) : null}
@@ -306,11 +305,16 @@ const AppSidebar: React.FC = () => {
             <li key={key} className="min-w-0">
               <Link
                 href={item.path}
-                className={[linkBase, padLeft, active ? "text-white shadow-sm" : inactiveLink].join(" ")}
-                style={active ? { backgroundColor: FORTUNA_PRIMARY_RED } : undefined}
+                aria-current={active ? "page" : undefined}
+                aria-label={showText ? undefined : item.name}
+                className={[...itemCls, active ? "fortuna-nav-active" : ""].join(" ")}
               >
-                {item.icon ? <span className="mr-3 shrink-0">{item.icon}</span> : null}
-                {showText ? <span className="truncate">{item.name}</span> : null}
+                {icon || (level > 0 ? <span className="fortuna-nav-dot mr-3" /> : null)}
+                {showText ? (
+                  <span className={level > 0 ? "fortuna-nav-label line-clamp-2 min-w-0 leading-tight" : "fortuna-nav-label min-w-0 truncate"} title={item.name}>
+                    {item.name}
+                  </span>
+                ) : null}
               </Link>
             </li>
           );
@@ -321,7 +325,7 @@ const AppSidebar: React.FC = () => {
 
   return (
     <aside
-      className={`fixed top-0 left-0 h-screen z-50 border-r border-gray-200 
+      className={`fortuna-nav fixed top-0 left-0 flex h-dvh max-w-[85vw] flex-col z-50 border-r border-gray-200
         bg-white dark:bg-gray-900 transition-all duration-300
         ${isExpanded || isHovered || isMobileOpen ? "w-[290px]" : "w-[90px]"}
         ${isMobileOpen ? "translate-x-0" : "-translate-x-full"}
@@ -330,17 +334,17 @@ const AppSidebar: React.FC = () => {
       onMouseEnter={() => !isExpanded && setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
     >
-      <div className="p-6">
+      <div className="shrink-0 p-6">
         <Link href="/">
           <Image src="/images/logo/logo.svg" alt="Logo" width={175} height={60} />
         </Link>
       </div>
 
-      <div className="px-4 overflow-y-auto h-[calc(100vh-100px)]">
-        <h2 className="text-xs uppercase text-gray-400 mb-3">{showText ? "Menu" : <HorizontaLDots />}</h2>
+      <div className="custom-scrollbar min-h-0 flex-1 overflow-y-auto px-4 pb-4">
+        <h2 className="fortuna-nav-heading mb-3">{showText ? "Menu" : <HorizontaLDots />}</h2>
         {renderItems(navItems, "menu", 0)}
 
-        <h2 className="text-xs uppercase text-gray-400 mt-6 mb-3">{showText ? "Others" : <HorizontaLDots />}</h2>
+        <h2 className="fortuna-nav-heading mt-6 mb-3">{showText ? "Others" : <HorizontaLDots />}</h2>
         {renderItems(othersItems, "others", 0)}
 
         {showText ? <SidebarWidget /> : null}

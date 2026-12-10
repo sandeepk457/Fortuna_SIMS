@@ -1,5 +1,5 @@
 const pool = require("../config/db");
-const { AppError, isUuid } = require("./cycleCountRules");
+const { AppError, isUuid, resolveSettings } = require("./cycleCountRules");
 
 const PG_ERROR_MESSAGES = {
   23505: [409, "This record already exists."],
@@ -90,26 +90,46 @@ const insertHistory = (client, { plan, lineId = null, action, previousStatus = n
     ]
   );
 
+const SETTINGS_COLUMNS = `
+  s.warehouse_id, s.tolerance_percent::float8 AS tolerance_percent,
+  s.high_value_threshold::float8 AS high_value_threshold, s.max_recount_rounds, s.default_count_mode,
+  s.default_frequency, s.default_include_blocked, s.default_include_expired, s.default_freeze_movements,
+  s.updated_at, su.name AS updated_by_name`;
+
 const getEffectiveSettings = async (db, warehouseId) => {
   const { rows } = await db.query(
-    `SELECT warehouse_id, tolerance_percent::float8 AS tolerance_percent,
-            high_value_threshold::float8 AS high_value_threshold,
-            max_recount_rounds, default_count_mode
-     FROM cycle_count_settings
-     WHERE is_active AND (warehouse_id IS NULL OR warehouse_id = $1)
-     ORDER BY warehouse_id NULLS LAST
-     LIMIT 1`,
+    `SELECT ${SETTINGS_COLUMNS}
+     FROM cycle_count_settings s
+     LEFT JOIN user_master su ON su.id = s.updated_by
+     WHERE s.is_active AND (s.warehouse_id IS NULL OR s.warehouse_id = $1)`,
     [isUuid(warehouseId) ? warehouseId : null]
   );
-  return (
-    rows[0] || {
-      warehouse_id: null,
-      tolerance_percent: 5,
-      high_value_threshold: 25000,
-      max_recount_rounds: 2,
-      default_count_mode: "Blind",
-    }
+  return resolveSettings(
+    rows.find((row) => row.warehouse_id === null),
+    rows.find((row) => row.warehouse_id !== null)
   );
+};
+
+const insertSettingsHistory = (client, { area, warehouseId = null, refKey = null, oldValues = null, newValues = null, user }) =>
+  client.query(
+    `INSERT INTO cycle_count_settings_history (area, warehouse_id, ref_key, old_values, new_values, changed_by)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [
+      area,
+      warehouseId,
+      refKey,
+      oldValues ? JSON.stringify(oldValues) : null,
+      newValues ? JSON.stringify(newValues) : null,
+      user.id,
+    ]
+  );
+
+const getScopeTypes = async (db, planId) => {
+  const { rows } = await db.query(
+    "SELECT DISTINCT scope_type FROM cycle_count_scope WHERE cycle_count_id = $1",
+    [planId]
+  );
+  return rows.map((row) => row.scope_type);
 };
 
 const isPlanCounter = async (db, planId, userId) => {
@@ -173,7 +193,10 @@ module.exports = {
   lockPlan,
   getPlan,
   insertHistory,
+  SETTINGS_COLUMNS,
   getEffectiveSettings,
+  insertSettingsHistory,
+  getScopeTypes,
   isPlanCounter,
   BIN_LOCATION_JOINS,
   LOCATION_SCOPE_FILTER,

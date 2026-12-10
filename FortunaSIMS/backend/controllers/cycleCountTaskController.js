@@ -4,13 +4,17 @@ const {
   ASSIGNMENT_STATUS,
   ASSIGNMENT_TYPES,
   COUNT_METHODS,
-  COUNTER_ROLES,
   AppError,
-  can,
+  rolesWith,
   assertTransition,
+  isAllowedAction,
   canSeeSystemQty,
   computeVariance,
   isRecountRequired,
+  defaultAssignmentType,
+  includeEmptyBinsDefault,
+  assertDueDate,
+  splitTargets,
   isUuid,
   isBlank,
   isValidDate,
@@ -29,6 +33,7 @@ const {
   lockPlan,
   getPlan,
   insertHistory,
+  getScopeTypes,
   BIN_LOCATION_JOINS,
   LOCATION_SCOPE_FILTER,
   ITEM_SCOPE_FILTER,
@@ -37,13 +42,14 @@ const {
 
 const MAX_BATCH_LINES = 500;
 const MAX_TARGETS = 2000;
+const MAX_SPLIT_COUNTERS = 50;
 const OPEN_TASK_STATUSES = [ASSIGNMENT_STATUS.ASSIGNED, ASSIGNMENT_STATUS.IN_PROGRESS];
 
 // ======================================================
 // HELPERS
 // ======================================================
 
-const getActiveCounter = async (db, userId) => {
+const getActiveCounter = async (db, userId, counterRoles) => {
   const id = Number(userId);
   if (!Number.isInteger(id) || id <= 0) {
     throw new AppError(400, "Choose a counter.");
@@ -51,10 +57,10 @@ const getActiveCounter = async (db, userId) => {
   const { rows } = await db.query(
     `SELECT id, name, role FROM user_master
      WHERE id = $1 AND role = ANY($2) AND COALESCE(status, 'Active') = 'Active'`,
-    [id, COUNTER_ROLES]
+    [id, counterRoles]
   );
   if (!rows.length) {
-    throw new AppError(400, `Choose an active counter (${COUNTER_ROLES.join(", ")}).`);
+    throw new AppError(400, `Choose an active counter (${counterRoles.join(", ")}).`);
   }
   return rows[0];
 };
@@ -65,6 +71,15 @@ const parseDueDate = (value) => {
     throw new AppError(400, "Due date is not valid.");
   }
   return value;
+};
+
+const assertDueDateForPlan = async (client, plan, dueDate) => {
+  if (!dueDate) return;
+  const { rows } = await client.query(
+    "SELECT CURRENT_DATE::text AS today, plan_date::text AS plan_date FROM cycle_count_hdr WHERE cycle_count_id = $1",
+    [plan.cycle_count_id]
+  );
+  assertDueDate(dueDate, { today: rows[0].today, planDate: rows[0].plan_date });
 };
 
 const lockTask = async (client, assignmentId) => {
@@ -134,13 +149,14 @@ exports.getAssignments = async (req, res) => {
   try {
     const planId = requireUuidParam(req.params.id, "plan");
     const { rows } = await pool.query(
-      `SELECT t.assignment_id, t.assigned_user_id, u.name AS assigned_to_name, u.employee_id, u.role,
+      `SELECT t.assignment_id, t.assigned_user_id, u.name AS assigned_to_name, u.employee_id, u.role, u.phone,
               t.assignment_type, t.recount_round, t.assignment_status, t.due_date::text AS due_date,
-              t.target_count_qty, t.assigned_at, t.started_at, t.completed_at, t.remarks,
-              ab.name AS assigned_by_name,
+              t.target_count_qty, t.assigned_at, t.started_at, t.completed_at, t.remarks, t.allow_reassign,
+              ab.name AS assigned_by_name, h.count_status AS plan_status,
               COALESCE(tg.targets, 0) AS targets, COALESCE(tg.labels, '{}') AS target_labels,
               COALESCE(ln.total, 0) AS lines_total, COALESCE(ln.counted, 0) AS lines_counted
        FROM cycle_count_task_assignments t
+       JOIN cycle_count_hdr h ON h.cycle_count_id = t.cycle_count_id
        JOIN user_master u ON u.id = t.assigned_user_id
        LEFT JOIN user_master ab ON ab.id = t.assigned_by
        LEFT JOIN LATERAL (
@@ -161,7 +177,20 @@ exports.getAssignments = async (req, res) => {
        ORDER BY t.recount_round, (t.assignment_status = 'Cancelled'), u.name`,
       [planId]
     );
-    return res.json({ success: true, data: rows });
+    const manage = Boolean(req.permissions.manage);
+    return res.json({
+      success: true,
+      data: rows.map(({ plan_status, ...row }) => {
+        const canCancel = manage && isAllowedAction("assign", plan_status) &&
+          row.assignment_status !== ASSIGNMENT_STATUS.CANCELLED && !row.started_at && row.lines_counted === 0;
+        return {
+          ...row,
+          phone: manage ? row.phone : null,
+          can_cancel: canCancel,
+          can_reassign: canCancel && row.allow_reassign && row.assignment_status === ASSIGNMENT_STATUS.ASSIGNED,
+        };
+      }),
+    });
   } catch (error) {
     return sendError(res, error, "Failed to load assignments.");
   }
@@ -278,6 +307,56 @@ const describeTaken = (rows, label) =>
     .map((row) => row[label])
     .join(", ") + (rows.length > 5 ? ` and ${rows.length - 5} more` : "");
 
+const findUnassignedBins = async (client, plan, body) => {
+  const includeEmpty = isBlank(body.include_empty_bins)
+    ? includeEmptyBinsDefault({ countType: plan.count_type, scopeTypes: await getScopeTypes(client, plan.cycle_count_id) })
+    : parseBoolean(body.include_empty_bins, false);
+  const values = [plan.cycle_count_id];
+  const conditions = ["h.cycle_count_id = $1", "x.target_id IS NULL", LOCATION_SCOPE_FILTER];
+  if (isUuid(body.zone_id)) {
+    values.push(body.zone_id);
+    conditions.push(`z.zone_id = $${values.length}`);
+  }
+  if (isUuid(body.rack_id)) {
+    values.push(body.rack_id);
+    conditions.push(`r.rack_id = $${values.length}`);
+  }
+  if (!includeEmpty) {
+    conditions.push("EXISTS (SELECT 1 FROM cycle_count_dtl d WHERE d.cycle_count_id = h.cycle_count_id AND d.bin_id = b.bin_id)");
+  }
+
+  const { rows } = await client.query(
+    `SELECT b.bin_id, COUNT(*) OVER ()::int AS total_count
+     FROM cycle_count_hdr h
+     JOIN warehouse_zones z ON z.warehouse_id = h.warehouse_id
+     JOIN warehouse_aisles a ON a.zone_id = z.zone_id
+     JOIN warehouse_racks r ON r.aisle_id = a.aisle_id
+     JOIN warehouse_bins b ON b.rack_id = r.rack_id
+     LEFT JOIN cycle_count_assignment_targets x ON x.cycle_count_id = h.cycle_count_id AND x.bin_id = b.bin_id
+     WHERE ${conditions.join(" AND ")}
+     ORDER BY b.bin_code
+     LIMIT ${MAX_TARGETS}`,
+    values
+  );
+  return { ids: rows.map((row) => row.bin_id), total: rows.length ? rows[0].total_count : 0 };
+};
+
+const ITEM_ELIGIBLE = `(EXISTS (SELECT 1 FROM cycle_count_dtl d WHERE d.cycle_count_id = $1 AND d.item_id = i.id)
+    OR EXISTS (SELECT 1 FROM cycle_count_scope s WHERE s.cycle_count_id = $1 AND s.scope_type = 'ITEM' AND s.item_id = i.id))`;
+
+const findUnassignedItems = async (client, plan) => {
+  const { rows } = await client.query(
+    `SELECT i.id, COUNT(*) OVER ()::int AS total_count
+     FROM items i
+     LEFT JOIN cycle_count_assignment_targets x ON x.cycle_count_id = $1 AND x.item_id = i.id
+     WHERE x.target_id IS NULL AND ${ITEM_ELIGIBLE}
+     ORDER BY i.item_name, i.id
+     LIMIT ${MAX_TARGETS}`,
+    [plan.cycle_count_id]
+  );
+  return { ids: rows.map((row) => row.id), total: rows.length ? rows[0].total_count : 0 };
+};
+
 const resolveBinTargets = async (client, plan, body) => {
   const binIds = uniqueUuids(body.bin_ids, MAX_TARGETS);
 
@@ -307,48 +386,19 @@ const resolveBinTargets = async (client, plan, body) => {
     return [];
   }
 
-  const includeEmpty = parseBoolean(body.include_empty_bins, plan.count_type === "Physical");
-  const values = [plan.cycle_count_id];
-  const conditions = ["h.cycle_count_id = $1", "x.target_id IS NULL", LOCATION_SCOPE_FILTER];
-  if (isUuid(body.zone_id)) {
-    values.push(body.zone_id);
-    conditions.push(`z.zone_id = $${values.length}`);
-  }
-  if (isUuid(body.rack_id)) {
-    values.push(body.rack_id);
-    conditions.push(`r.rack_id = $${values.length}`);
-  }
-  if (!includeEmpty) {
-    conditions.push("EXISTS (SELECT 1 FROM cycle_count_dtl d WHERE d.cycle_count_id = h.cycle_count_id AND d.bin_id = b.bin_id)");
-  }
-
-  const { rows } = await client.query(
-    `SELECT b.bin_id
-     FROM cycle_count_hdr h
-     JOIN warehouse_zones z ON z.warehouse_id = h.warehouse_id
-     JOIN warehouse_aisles a ON a.zone_id = z.zone_id
-     JOIN warehouse_racks r ON r.aisle_id = a.aisle_id
-     JOIN warehouse_bins b ON b.rack_id = r.rack_id
-     LEFT JOIN cycle_count_assignment_targets x ON x.cycle_count_id = h.cycle_count_id AND x.bin_id = b.bin_id
-     WHERE ${conditions.join(" AND ")}
-     ORDER BY b.bin_code
-     LIMIT ${MAX_TARGETS + 1}`,
-    values
-  );
-  if (rows.length > MAX_TARGETS) {
+  const { ids, total } = await findUnassignedBins(client, plan, body);
+  if (total > MAX_TARGETS) {
     throw new AppError(400, `More than ${MAX_TARGETS} bins match. Pick a zone or rack to split the work.`);
   }
-  return rows.map((row) => row.bin_id);
+  return ids;
 };
 
 const resolveItemTargets = async (client, plan, body) => {
   const itemIds = uniqueUuids(body.item_ids, MAX_TARGETS);
-  const eligible = `(EXISTS (SELECT 1 FROM cycle_count_dtl d WHERE d.cycle_count_id = $1 AND d.item_id = i.id)
-    OR EXISTS (SELECT 1 FROM cycle_count_scope s WHERE s.cycle_count_id = $1 AND s.scope_type = 'ITEM' AND s.item_id = i.id))`;
 
   if (itemIds.length) {
     const { rows } = await client.query(
-      `SELECT i.id, i.item_code, x.target_id IS NOT NULL AS taken, ${eligible} AS eligible
+      `SELECT i.id, i.item_code, x.target_id IS NOT NULL AS taken, ${ITEM_ELIGIBLE} AS eligible
        FROM items i
        LEFT JOIN cycle_count_assignment_targets x ON x.cycle_count_id = $1 AND x.item_id = i.id
        WHERE i.id = ANY($2::uuid[])`,
@@ -369,18 +419,82 @@ const resolveItemTargets = async (client, plan, body) => {
     return [];
   }
 
-  const { rows } = await client.query(
-    `SELECT i.id
-     FROM items i
-     LEFT JOIN cycle_count_assignment_targets x ON x.cycle_count_id = $1 AND x.item_id = i.id
-     WHERE x.target_id IS NULL AND ${eligible}
-     LIMIT ${MAX_TARGETS + 1}`,
-    [plan.cycle_count_id]
-  );
-  if (rows.length > MAX_TARGETS) {
+  const { ids, total } = await findUnassignedItems(client, plan);
+  if (total > MAX_TARGETS) {
     throw new AppError(400, `More than ${MAX_TARGETS} items match. Select items in smaller groups.`);
   }
-  return rows.map((row) => row.id);
+  return ids;
+};
+
+const parseAssignmentType = (value) => {
+  if (!ASSIGNMENT_TYPES.includes(value)) {
+    throw new AppError(400, "Assignment type must be BIN or ITEM.");
+  }
+  return value;
+};
+
+const getAssignedType = async (client, plan) => {
+  const { rows } = await client.query(
+    `SELECT CASE WHEN bin_id IS NOT NULL THEN 'BIN' ELSE 'ITEM' END AS type
+     FROM cycle_count_assignment_targets WHERE cycle_count_id = $1 LIMIT 1`,
+    [plan.cycle_count_id]
+  );
+  return rows.length ? rows[0].type : null;
+};
+
+const assertAssignmentType = (assignedType, type) => {
+  if (assignedType && assignedType !== type) {
+    throw new AppError(409, `This plan is already assigned by ${assignedType === "BIN" ? "bin" : "item"}. Use the same assignment type.`);
+  }
+};
+
+const assignTargets = async (client, plan, { counter, type, targetIds, dueDate, targetQty = null, remarks, allowReassign = null, user }) => {
+  const { rows: tasks } = await client.query(
+    `INSERT INTO cycle_count_task_assignments
+       (cycle_count_id, assigned_user_id, assignment_type, recount_round, assignment_status,
+        due_date, target_count_qty, remarks, assigned_by, assigned_at, allow_reassign)
+     VALUES ($1, $2, $3, 0, 'Assigned', $4, $5, $6, $7, CURRENT_TIMESTAMP, COALESCE($8::boolean, false))
+     ON CONFLICT (cycle_count_id, assigned_user_id, recount_round) DO UPDATE SET
+       assignment_type = EXCLUDED.assignment_type,
+       assignment_status = CASE cycle_count_task_assignments.assignment_status
+         WHEN 'Cancelled' THEN 'Assigned'
+         WHEN 'Submitted' THEN 'In Progress'
+         ELSE cycle_count_task_assignments.assignment_status
+       END,
+       completed_at = NULL,
+       due_date = COALESCE(EXCLUDED.due_date, cycle_count_task_assignments.due_date),
+       target_count_qty = COALESCE(EXCLUDED.target_count_qty, cycle_count_task_assignments.target_count_qty),
+       remarks = COALESCE(EXCLUDED.remarks, cycle_count_task_assignments.remarks),
+       allow_reassign = COALESCE($8::boolean, cycle_count_task_assignments.allow_reassign),
+       assigned_by = EXCLUDED.assigned_by,
+       updated_at = CURRENT_TIMESTAMP
+     RETURNING *`,
+    [plan.cycle_count_id, counter.id, type, dueDate, targetQty, remarks, user.id, allowReassign]
+  );
+  const task = tasks[0];
+  const column = type === "BIN" ? "bin_id" : "item_id";
+
+  await client.query(
+    `INSERT INTO cycle_count_assignment_targets (cycle_count_id, assignment_id, ${column})
+     SELECT $1, $2, unnest($3::uuid[])`,
+    [plan.cycle_count_id, task.assignment_id, targetIds]
+  );
+  const { rowCount: lines } = await client.query(
+    `UPDATE cycle_count_dtl SET assignment_id = $2, updated_at = CURRENT_TIMESTAMP
+     WHERE cycle_count_id = $1 AND assignment_id IS NULL AND recount_round = 0 AND ${column} = ANY($3::uuid[])`,
+    [plan.cycle_count_id, task.assignment_id, targetIds]
+  );
+
+  await insertHistory(client, {
+    plan,
+    action: "ASSIGNED",
+    previousStatus: plan.count_status,
+    newStatus: plan.count_status,
+    remarks,
+    details: { assignment_id: task.assignment_id, counter: counter.name, type, targets: targetIds.length, lines },
+    user,
+  });
+  return { task, lines };
 };
 
 exports.createAssignment = async (req, res) => {
@@ -390,26 +504,21 @@ exports.createAssignment = async (req, res) => {
       const plan = await lockPlan(client, req.params.id);
       assertTransition("assign", plan.count_status);
 
-      const type = body.assignment_type;
-      if (!ASSIGNMENT_TYPES.includes(type)) {
-        throw new AppError(400, "Assignment type must be BIN or ITEM.");
-      }
-      const counter = await getActiveCounter(client, body.assigned_user_id);
+      const type = parseAssignmentType(body.assignment_type);
+      const counter = await getActiveCounter(client, body.assigned_user_id, rolesWith(req.permissionMap, "count"));
       const dueDate = parseDueDate(body.due_date);
+      await assertDueDateForPlan(client, plan, dueDate);
       const targetQty = isBlank(body.target_count_qty) ? null : Number(body.target_count_qty);
       if (targetQty !== null && (!Number.isInteger(targetQty) || targetQty < 0)) {
         throw new AppError(400, "Target lines must be a whole number.");
       }
       const remarks = cleanText(body.remarks, 500);
-
-      const { rows: existing } = await client.query(
-        `SELECT CASE WHEN bin_id IS NOT NULL THEN 'BIN' ELSE 'ITEM' END AS type
-         FROM cycle_count_assignment_targets WHERE cycle_count_id = $1 LIMIT 1`,
-        [plan.cycle_count_id]
-      );
-      if (existing.length && existing[0].type !== type) {
-        throw new AppError(409, `This plan is already assigned by ${existing[0].type === "BIN" ? "bin" : "item"}. Use the same assignment type.`);
+      const allowReassign = parseBoolean(body.allow_reassign, null);
+      if (allowReassign === undefined) {
+        throw new AppError(400, "Allow reassign must be true or false.");
       }
+
+      assertAssignmentType(await getAssignedType(client, plan), type);
 
       const targetIds = type === "BIN"
         ? await resolveBinTargets(client, plan, body)
@@ -418,48 +527,14 @@ exports.createAssignment = async (req, res) => {
         throw new AppError(400, `Select at least one unassigned ${type === "BIN" ? "bin" : "item"}.`);
       }
 
-      const { rows: tasks } = await client.query(
-        `INSERT INTO cycle_count_task_assignments
-           (cycle_count_id, assigned_user_id, assignment_type, recount_round, assignment_status,
-            due_date, target_count_qty, remarks, assigned_by, assigned_at)
-         VALUES ($1, $2, $3, 0, 'Assigned', $4, $5, $6, $7, CURRENT_TIMESTAMP)
-         ON CONFLICT (cycle_count_id, assigned_user_id, recount_round) DO UPDATE SET
-           assignment_type = EXCLUDED.assignment_type,
-           assignment_status = CASE cycle_count_task_assignments.assignment_status
-             WHEN 'Cancelled' THEN 'Assigned'
-             WHEN 'Submitted' THEN 'In Progress'
-             ELSE cycle_count_task_assignments.assignment_status
-           END,
-           completed_at = NULL,
-           due_date = COALESCE(EXCLUDED.due_date, cycle_count_task_assignments.due_date),
-           target_count_qty = COALESCE(EXCLUDED.target_count_qty, cycle_count_task_assignments.target_count_qty),
-           remarks = COALESCE(EXCLUDED.remarks, cycle_count_task_assignments.remarks),
-           assigned_by = EXCLUDED.assigned_by,
-           updated_at = CURRENT_TIMESTAMP
-         RETURNING *`,
-        [plan.cycle_count_id, counter.id, type, dueDate, targetQty, remarks, req.user.id]
-      );
-      const task = tasks[0];
-      const column = type === "BIN" ? "bin_id" : "item_id";
-
-      await client.query(
-        `INSERT INTO cycle_count_assignment_targets (cycle_count_id, assignment_id, ${column})
-         SELECT $1, $2, unnest($3::uuid[])`,
-        [plan.cycle_count_id, task.assignment_id, targetIds]
-      );
-      const { rowCount: lines } = await client.query(
-        `UPDATE cycle_count_dtl SET assignment_id = $2, updated_at = CURRENT_TIMESTAMP
-         WHERE cycle_count_id = $1 AND assignment_id IS NULL AND recount_round = 0 AND ${column} = ANY($3::uuid[])`,
-        [plan.cycle_count_id, task.assignment_id, targetIds]
-      );
-
-      await insertHistory(client, {
-        plan,
-        action: "ASSIGNED",
-        previousStatus: plan.count_status,
-        newStatus: plan.count_status,
+      const { task, lines } = await assignTargets(client, plan, {
+        counter,
+        type,
+        targetIds,
+        dueDate,
+        targetQty,
         remarks,
-        details: { assignment_id: task.assignment_id, counter: counter.name, type, targets: targetIds.length, lines },
+        allowReassign,
         user: req.user,
       });
       return { task, counter, targets: targetIds.length, lines };
@@ -475,6 +550,148 @@ exports.createAssignment = async (req, res) => {
   }
 };
 
+const parseCounterIds = (value) => {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new AppError(400, "Choose at least one counter.");
+  }
+  if (value.length > MAX_SPLIT_COUNTERS) {
+    throw new AppError(400, `Choose at most ${MAX_SPLIT_COUNTERS} counters.`);
+  }
+  const ids = value.map((id) => Number(id));
+  if (ids.some((id) => !Number.isInteger(id) || id <= 0)) {
+    throw new AppError(400, "One or more counters are not valid.");
+  }
+  if (new Set(ids).size !== ids.length) {
+    throw new AppError(400, "Each counter can be chosen only once.");
+  }
+  return ids;
+};
+
+const getActiveCounters = async (db, userIds, counterRoles) => {
+  const { rows } = await db.query(
+    `SELECT id, name FROM user_master
+     WHERE id = ANY($1::int[]) AND role = ANY($2) AND COALESCE(status, 'Active') = 'Active'`,
+    [userIds, counterRoles]
+  );
+  if (rows.length !== userIds.length) {
+    throw new AppError(400, `Choose active counters only (${counterRoles.join(", ")}).`);
+  }
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return userIds.map((id) => byId.get(id));
+};
+
+exports.splitAssignments = async (req, res) => {
+  try {
+    const body = req.body || {};
+    const requestedType = isBlank(body.assignment_type) ? null : parseAssignmentType(body.assignment_type);
+    const userIds = parseCounterIds(body.assigned_user_ids);
+    const dueDate = parseDueDate(body.due_date);
+    const remarks = cleanText(body.remarks, 500);
+    const maxPerUser = isBlank(body.max_per_user) ? 0 : Number(body.max_per_user);
+    if (!Number.isInteger(maxPerUser) || maxPerUser < 0) {
+      throw new AppError(400, "Max tasks per user must be a whole number (0 = no limit).");
+    }
+    const allowReassign = parseBoolean(body.allow_reassign, false);
+    if (allowReassign === undefined) {
+      throw new AppError(400, "Allow reassign must be true or false.");
+    }
+
+    const result = await withTransaction(async (client) => {
+      const plan = await lockPlan(client, req.params.id);
+      assertTransition("assign", plan.count_status);
+      await assertDueDateForPlan(client, plan, dueDate);
+
+      const assignedType = await getAssignedType(client, plan);
+      let type = requestedType;
+      if (!type) {
+        type = defaultAssignmentType({
+          existingType: assignedType,
+          scopeTypes: await getScopeTypes(client, plan.cycle_count_id),
+        });
+      }
+      assertAssignmentType(assignedType, type);
+      const counters = await getActiveCounters(client, userIds, rolesWith(req.permissionMap, "count"));
+
+      const found = type === "BIN"
+        ? await findUnassignedBins(client, plan, {
+          zone_id: body.zone_id,
+          rack_id: body.rack_id,
+          include_empty_bins: body.include_empty_bins,
+        })
+        : await findUnassignedItems(client, plan);
+      const targetIds = found.ids;
+      if (!targetIds.length) {
+        throw new AppError(400, `No ${type === "BIN" ? "bins" : "items"} left to assign in this plan.`);
+      }
+
+      const { rows: held } = await client.query(
+        `SELECT t.assigned_user_id, COUNT(x.target_id)::int AS held
+         FROM cycle_count_task_assignments t
+         JOIN cycle_count_assignment_targets x ON x.assignment_id = t.assignment_id
+         WHERE t.cycle_count_id = $1 AND t.recount_round = 0 AND t.assigned_user_id = ANY($2::int[])
+         GROUP BY t.assigned_user_id`,
+        [plan.cycle_count_id, userIds]
+      );
+      const heldBy = new Map(held.map((row) => [row.assigned_user_id, row.held]));
+      const { chunks, leftover } = splitTargets(
+        targetIds,
+        counters.map((counter) => ({ id: counter.id, held: heldBy.get(counter.id) || 0 })),
+        maxPerUser
+      );
+      if (!chunks.length) {
+        throw new AppError(400, `The selected counters already have ${maxPerUser} task(s) each. Raise Max Tasks per User or choose other counters.`);
+      }
+
+      const byId = new Map(counters.map((counter) => [counter.id, counter]));
+      const assignments = [];
+      for (const chunk of chunks) {
+        const counter = byId.get(chunk.userId);
+        const { task, lines } = await assignTargets(client, plan, {
+          counter,
+          type,
+          targetIds: chunk.targetIds,
+          dueDate,
+          remarks,
+          allowReassign,
+          user: req.user,
+        });
+        assignments.push({
+          assignment_id: task.assignment_id,
+          assigned_user_id: counter.id,
+          counter_name: counter.name,
+          targets: chunk.targetIds.length,
+          lines,
+        });
+      }
+      return {
+        type,
+        assignments,
+        assigned: targetIds.length - leftover.length,
+        capped: leftover.length,
+        overflow: found.total - targetIds.length,
+      };
+    });
+
+    const noun = result.type === "BIN" ? "bin(s)" : "item(s)";
+    const cappedNote = result.capped ? ` ${result.capped} ${noun} left unassigned (max ${maxPerUser} per user).` : "";
+    const overflowNote = result.overflow
+      ? ` ${result.overflow} more ${noun} left unassigned (max ${MAX_TARGETS} per split). Assign again for the rest.`
+      : "";
+    return res.status(201).json({
+      success: true,
+      message: `${result.assigned} ${noun} split across ${result.assignments.length} counter(s).${cappedNote}${overflowNote}`,
+      data: {
+        assignment_type: result.type,
+        assignments: result.assignments,
+        assigned_targets: result.assigned,
+        left_unassigned: result.capped + result.overflow,
+      },
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to split the count work.");
+  }
+};
+
 exports.cancelAssignment = async (req, res) => {
   try {
     const result = await withTransaction(async (client) => {
@@ -482,6 +699,9 @@ exports.cancelAssignment = async (req, res) => {
       assertTransition("assign", plan.count_status);
       if (task.assignment_status === ASSIGNMENT_STATUS.CANCELLED) {
         throw new AppError(409, "This task is already cancelled.");
+      }
+      if (task.started_at) {
+        throw new AppError(409, "This task has already started, so it cannot be removed.");
       }
 
       const round = task.recount_round;
@@ -545,6 +765,115 @@ exports.cancelAssignment = async (req, res) => {
   }
 };
 
+exports.reassignAssignment = async (req, res) => {
+  try {
+    const body = req.body || {};
+    const result = await withTransaction(async (client) => {
+      const { plan, task } = await lockTask(client, req.params.assignmentId);
+      assertTransition("assign", plan.count_status);
+      if (task.assignment_status === ASSIGNMENT_STATUS.CANCELLED) {
+        throw new AppError(409, "This task is already cancelled.");
+      }
+      if (!task.allow_reassign) {
+        throw new AppError(409, "Reassign is off for this task.");
+      }
+      const { rows: counted } = await client.query(
+        `SELECT COUNT(*)::int AS total FROM cycle_count_dtl
+         WHERE assignment_id = $1 AND count_status = ANY($2)`,
+        [task.assignment_id, [LINE_STATUS.COUNTED, LINE_STATUS.RECOUNTED]]
+      );
+      if (task.assignment_status !== ASSIGNMENT_STATUS.ASSIGNED || counted[0].total > 0) {
+        throw new AppError(409, "This task has started, so it cannot be reassigned.");
+      }
+      const counter = await getActiveCounter(client, body.assigned_user_id, rolesWith(req.permissionMap, "count"));
+      if (counter.id === task.assigned_user_id) {
+        throw new AppError(400, `This task is already assigned to ${counter.name}.`);
+      }
+      const dueDate = parseDueDate(body.due_date);
+      await assertDueDateForPlan(client, plan, dueDate);
+
+      const { rows: previous } = await client.query("SELECT name FROM user_master WHERE id = $1", [task.assigned_user_id]);
+      const { rows: existing } = await client.query(
+        `SELECT assignment_id FROM cycle_count_task_assignments
+         WHERE cycle_count_id = $1 AND assigned_user_id = $2 AND recount_round = $3
+         FOR UPDATE`,
+        [plan.cycle_count_id, counter.id, task.recount_round]
+      );
+
+      const assignmentId = existing.length ? existing[0].assignment_id : task.assignment_id;
+      if (existing.length) {
+        await client.query(
+          "UPDATE cycle_count_assignment_targets SET assignment_id = $2 WHERE assignment_id = $1",
+          [task.assignment_id, assignmentId]
+        );
+        await client.query(
+          "UPDATE cycle_count_dtl SET assignment_id = $2, updated_at = CURRENT_TIMESTAMP WHERE assignment_id = $1",
+          [task.assignment_id, assignmentId]
+        );
+        await client.query(
+          "UPDATE cycle_count_recounts SET assignment_id = $2 WHERE assignment_id = $1",
+          [task.assignment_id, assignmentId]
+        );
+        await client.query(
+          `UPDATE cycle_count_task_assignments t SET
+             assignment_type = o.assignment_type,
+             assignment_status = CASE t.assignment_status
+               WHEN 'Cancelled' THEN 'Assigned'
+               WHEN 'Submitted' THEN 'In Progress'
+               ELSE t.assignment_status
+             END,
+             completed_at = NULL,
+             due_date = COALESCE($4::date, t.due_date, o.due_date),
+             remarks = COALESCE(t.remarks, o.remarks),
+             allow_reassign = t.allow_reassign AND o.allow_reassign,
+             assigned_by = $3,
+             updated_at = CURRENT_TIMESTAMP
+           FROM cycle_count_task_assignments o
+           WHERE t.assignment_id = $1 AND o.assignment_id = $2`,
+          [assignmentId, task.assignment_id, req.user.id, dueDate]
+        );
+        await client.query(
+          `UPDATE cycle_count_task_assignments
+           SET assignment_status = 'Cancelled', updated_at = CURRENT_TIMESTAMP
+           WHERE assignment_id = $1`,
+          [task.assignment_id]
+        );
+      } else {
+        await client.query(
+          `UPDATE cycle_count_task_assignments
+           SET assigned_user_id = $2, assigned_by = $3, assigned_at = CURRENT_TIMESTAMP,
+               due_date = COALESCE($4::date, due_date), updated_at = CURRENT_TIMESTAMP
+           WHERE assignment_id = $1`,
+          [task.assignment_id, counter.id, req.user.id, dueDate]
+        );
+      }
+
+      await insertHistory(client, {
+        plan,
+        action: "REASSIGNED",
+        previousStatus: plan.count_status,
+        newStatus: plan.count_status,
+        details: {
+          assignment_id: assignmentId,
+          from: previous.length ? previous[0].name : null,
+          to: counter.name,
+          ...(existing.length ? { merged_from: task.assignment_id } : {}),
+        },
+        user: req.user,
+      });
+      return { assignmentId, counter };
+    });
+
+    return res.json({
+      success: true,
+      message: `Count task reassigned to ${result.counter.name}.`,
+      data: { assignment_id: result.assignmentId },
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to reassign the count task.");
+  }
+};
+
 // ======================================================
 // MY TASKS (COUNTER)
 // ======================================================
@@ -601,7 +930,7 @@ exports.getMyTasks = async (req, res) => {
   }
 };
 
-const loadTaskForUser = async (assignmentId, user) => {
+const loadTaskForUser = async (assignmentId, user, permissions) => {
   requireUuidParam(assignmentId, "task");
   const { rows } = await pool.query(
     `SELECT t.*, t.due_date::text AS due_date, h.count_number, h.count_type, h.count_mode, h.count_status,
@@ -620,7 +949,7 @@ const loadTaskForUser = async (assignmentId, user) => {
   }
   const task = rows[0];
   const isOwner = task.assigned_user_id === user.id;
-  if (!isOwner && !can(user.role, "manage")) {
+  if (!isOwner && !permissions.manage) {
     throw new AppError(403, "This count task is assigned to another user.");
   }
   return { task, isOwner };
@@ -628,7 +957,7 @@ const loadTaskForUser = async (assignmentId, user) => {
 
 exports.getMyTask = async (req, res) => {
   try {
-    const { task, isOwner } = await loadTaskForUser(req.params.assignmentId, req.user);
+    const { task, isOwner } = await loadTaskForUser(req.params.assignmentId, req.user, req.permissions);
     const { rows: targets } = await pool.query(
       `SELECT x.bin_id, b.bin_code, z.zone_name, r.rack_name, x.item_id, i.item_code, i.item_name, i.uom
        FROM cycle_count_assignment_targets x
@@ -659,8 +988,8 @@ exports.getMyTask = async (req, res) => {
 
 exports.getMyTaskLines = async (req, res) => {
   try {
-    const { task, isOwner } = await loadTaskForUser(req.params.assignmentId, req.user);
-    const showSystemQty = canSeeSystemQty(task, { role: req.user.role, isCounter: isOwner });
+    const { task, isOwner } = await loadTaskForUser(req.params.assignmentId, req.user, req.permissions);
+    const showSystemQty = canSeeSystemQty(task, { permissions: req.permissions, isCounter: isOwner });
     const { page, limit, offset } = parsePaging(req.query, 50, 200);
     const values = [task.assignment_id];
     const conditions = ["d.assignment_id = $1"];
@@ -1123,7 +1452,7 @@ exports.createRecount = async (req, res) => {
       if (!plan.recount_enabled) {
         throw new AppError(409, "Recount is turned off for this plan.");
       }
-      const counter = await getActiveCounter(client, body.assigned_user_id);
+      const counter = await getActiveCounter(client, body.assigned_user_id, rolesWith(req.permissionMap, "count"));
       const dueDate = parseDueDate(body.due_date);
       const remarks = cleanText(body.remarks, 500);
 

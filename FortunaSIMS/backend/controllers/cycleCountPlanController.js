@@ -10,12 +10,20 @@ const {
   COUNT_METHODS,
   RECONCILIATION_ACTIONS,
   APPROVAL_DECISIONS,
-  COUNTER_ROLES,
+  COUNTING_STATUSES,
+  ASSIGNABLE_STATUSES,
+  MAX_MONEY,
   AppError,
-  permissionsFor,
+  rolesWith,
   assertTransition,
   actionsFor,
   canSeeSystemQty,
+  accuracyPercent,
+  assignStatusFor,
+  defaultAssignmentType,
+  includeEmptyBinsDefault,
+  isReleaseWithoutStockRefused,
+  countTypesMatching,
   planPrefix,
   formatPlanNumber,
   isUuid,
@@ -35,6 +43,7 @@ const {
   getPlan,
   insertHistory,
   getEffectiveSettings,
+  getScopeTypes,
   isPlanCounter,
   BIN_LOCATION_JOINS,
   LOCATION_SCOPE_FILTER,
@@ -42,14 +51,14 @@ const {
   UNIT_COST_JOIN,
   likePattern,
 } = require("../utils/cycleCountDb");
+const { isBinLockActive, getLockedBins, countPlanLockedBins } = require("../utils/cycleCountBinLock");
 
 const MAX_SCOPE_LINES = 200;
-const MAX_MONEY = 999999999999;
 
 exports.getMe = (req, res) =>
   res.json({
     success: true,
-    data: { ...req.user, permissions: permissionsFor(req.user.role) },
+    data: { ...req.user, permissions: req.permissions },
   });
 
 exports.getOptions = async (req, res) => {
@@ -222,73 +231,49 @@ exports.getCategories = async (req, res) => {
 
 exports.getCounters = async (req, res) => {
   try {
-    const { rows } = await pool.query(
-      `SELECT id, employee_id, name, role, department
-       FROM user_master
-       WHERE role = ANY($1) AND COALESCE(status, 'Active') = 'Active'
-       ORDER BY name`,
-      [COUNTER_ROLES]
-    );
-    return res.json({ success: true, data: rows });
+    const counterRoles = rolesWith(req.permissionMap, "count");
+    const values = [counterRoles];
+    const conditions = ["role = ANY($1)", "COALESCE(status, 'Active') = 'Active'"];
+
+    if (counterRoles.includes(req.query.role)) {
+      values.push(req.query.role);
+      conditions.push(`role = $${values.length}`);
+    }
+    if (!isBlank(req.query.search)) {
+      values.push(likePattern(req.query.search));
+      conditions.push(
+        `(name ILIKE $${values.length} OR employee_id ILIKE $${values.length} OR phone ILIKE $${values.length})`
+      );
+    }
+
+    const [counters, roles] = await Promise.all([
+      pool.query(
+        `SELECT id, employee_id, name, role, department, phone
+         FROM user_master
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY name`,
+        values
+      ),
+      pool.query(
+        `SELECT DISTINCT role
+         FROM user_master
+         WHERE role = ANY($1) AND COALESCE(status, 'Active') = 'Active'
+         ORDER BY role`,
+        [counterRoles]
+      ),
+    ]);
+    return res.json({ success: true, data: counters.rows, roles: roles.rows.map((row) => row.role) });
   } catch (error) {
     return sendError(res, error, "Failed to load counters.");
   }
 };
 
-// ======================================================
-// SETTINGS
-// ======================================================
-
-exports.getSettings = async (req, res) => {
+exports.getLockedBins = async (req, res) => {
   try {
-    const settings = await getEffectiveSettings(pool, req.query.warehouse_id);
-    return res.json({ success: true, data: settings });
+    const rows = await getLockedBins(pool, { warehouseId: req.query.warehouse_id, binIds: req.query.bin_ids });
+    return res.json({ success: true, data: rows });
   } catch (error) {
-    return sendError(res, error, "Failed to load settings.");
-  }
-};
-
-exports.updateSettings = async (req, res) => {
-  try {
-    const body = req.body || {};
-    const warehouseId = isBlank(body.warehouse_id) ? null : requireUuidParam(body.warehouse_id, "warehouse");
-    const tolerance = Number(body.tolerance_percent);
-    const highValue = Number(body.high_value_threshold);
-    const maxRounds = Number(body.max_recount_rounds);
-    const mode = body.default_count_mode;
-
-    if (!Number.isFinite(tolerance) || tolerance < 0 || tolerance > 100) {
-      throw new AppError(400, "Tolerance must be between 0 and 100 %.");
-    }
-    if (!Number.isFinite(highValue) || highValue < 0 || highValue > MAX_MONEY) {
-      throw new AppError(400, "High value threshold must be 0 or more.");
-    }
-    if (!Number.isInteger(maxRounds) || maxRounds < 0 || maxRounds > 2) {
-      throw new AppError(400, "Maximum recount rounds must be 0, 1 or 2.");
-    }
-    if (!COUNT_MODES.includes(mode)) {
-      throw new AppError(400, "Default count mode must be Blind or Non-blind.");
-    }
-
-    const { rows } = await pool.query(
-      `INSERT INTO cycle_count_settings
-         (warehouse_id, tolerance_percent, high_value_threshold, max_recount_rounds, default_count_mode, updated_by)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       ON CONFLICT (warehouse_id) DO UPDATE SET
-         tolerance_percent = EXCLUDED.tolerance_percent,
-         high_value_threshold = EXCLUDED.high_value_threshold,
-         max_recount_rounds = EXCLUDED.max_recount_rounds,
-         default_count_mode = EXCLUDED.default_count_mode,
-         is_active = true,
-         updated_by = EXCLUDED.updated_by,
-         updated_at = CURRENT_TIMESTAMP
-       RETURNING warehouse_id, tolerance_percent::float8 AS tolerance_percent,
-                 high_value_threshold::float8 AS high_value_threshold, max_recount_rounds, default_count_mode`,
-      [warehouseId, tolerance, highValue, maxRounds, mode, req.user.id]
-    );
-    return res.json({ success: true, message: "Settings saved.", data: rows[0] });
-  } catch (error) {
-    return sendError(res, error, "Failed to save settings.");
+    return sendError(res, error, "Failed to load locked bins.");
   }
 };
 
@@ -356,7 +341,10 @@ const parsePlanInput = (body, settings) => {
     throw new AppError(400, "Plan date is required.");
   }
 
-  const frequency = isBlank(body.frequency) ? null : body.frequency;
+  let frequency = isBlank(body.frequency) ? null : body.frequency;
+  if (body.frequency === undefined) {
+    frequency = body.count_type === "Cycle" ? settings.default_frequency || null : null;
+  }
   if (frequency && !FREQUENCIES.includes(frequency)) {
     throw new AppError(400, "Frequency must be Daily, Weekly or Monthly.");
   }
@@ -369,11 +357,15 @@ const parsePlanInput = (body, settings) => {
     throw new AppError(400, "Count mode must be Blind or Non-blind.");
   }
 
-  const includeBlocked = parseBoolean(body.include_blocked_stock, false);
-  const includeExpired = parseBoolean(body.include_expired_stock, true);
+  const includeBlocked = parseBoolean(body.include_blocked_stock, settings.default_include_blocked);
+  const includeExpired = parseBoolean(body.include_expired_stock, settings.default_include_expired);
   const recountEnabled = parseBoolean(body.recount_enabled, true);
   if ([includeBlocked, includeExpired, recountEnabled].includes(undefined)) {
     throw new AppError(400, "Include and recount options must be true or false.");
+  }
+  const freezeMovements = parseBoolean(body.freeze_movements, settings.default_freeze_movements);
+  if (freezeMovements === undefined) {
+    throw new AppError(400, "Freeze movements must be true or false.");
   }
 
   const tolerance = isBlank(body.tolerance_percent) ? settings.tolerance_percent : Number(body.tolerance_percent);
@@ -404,6 +396,7 @@ const parsePlanInput = (body, settings) => {
       high_value_threshold: highValue,
       recount_enabled: recountEnabled,
       max_recount_rounds: recountEnabled ? maxRounds : 0,
+      freeze_movements: freezeMovements,
       remarks: cleanText(body.remarks, 1000),
     },
     scope: body.count_type === "Physical" ? [] : parseScope(body.scope),
@@ -526,8 +519,8 @@ exports.createPlan = async (req, res) => {
         `INSERT INTO cycle_count_hdr
            (count_number, warehouse_id, count_type, count_status, plan_date, frequency, count_mode,
             include_blocked_stock, include_expired_stock, tolerance_percent, high_value_threshold,
-            recount_enabled, max_recount_rounds, remarks, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+            recount_enabled, max_recount_rounds, remarks, created_by, freeze_movements)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
          RETURNING *`,
         [
           countNumber,
@@ -545,6 +538,7 @@ exports.createPlan = async (req, res) => {
           header.max_recount_rounds,
           header.remarks,
           req.user.id,
+          header.freeze_movements,
         ]
       );
 
@@ -588,7 +582,7 @@ exports.updatePlan = async (req, res) => {
            warehouse_id = $2, plan_date = $3, frequency = $4, count_mode = $5,
            include_blocked_stock = $6, include_expired_stock = $7, tolerance_percent = $8,
            high_value_threshold = $9, recount_enabled = $10, max_recount_rounds = $11,
-           remarks = $12, updated_at = CURRENT_TIMESTAMP
+           remarks = $12, freeze_movements = $13, updated_at = CURRENT_TIMESTAMP
          WHERE cycle_count_id = $1
          RETURNING *`,
         [
@@ -604,6 +598,7 @@ exports.updatePlan = async (req, res) => {
           header.recount_enabled,
           header.max_recount_rounds,
           header.remarks,
+          header.freeze_movements,
         ]
       );
 
@@ -662,14 +657,14 @@ exports.releasePlan = async (req, res) => {
       const nextStatus = assertTransition("release", current.count_status);
 
       const { rows: warehouse } = await client.query(
-        "SELECT status::text AS status FROM warehouses WHERE warehouse_id = $1",
+        "SELECT warehouse_name, status::text AS status FROM warehouses WHERE warehouse_id = $1",
         [current.warehouse_id]
       );
       if (!warehouse.length || warehouse[0].status !== "Active") {
         throw new AppError(409, "The warehouse is not active. Edit the plan before releasing.");
       }
 
-      await client.query(
+      const { rowCount: lines } = await client.query(
         `INSERT INTO cycle_count_dtl
            (cycle_count_id, warehouse_id, item_id, bin_id, batch_number, system_qty, uom, unit_cost,
             stock_status, expiry_date, count_status)
@@ -695,6 +690,11 @@ exports.releasePlan = async (req, res) => {
            AND ${ITEM_SCOPE_FILTER}`,
         [current.cycle_count_id]
       );
+
+      const scopeTypes = await getScopeTypes(client, current.cycle_count_id);
+      if (isReleaseWithoutStockRefused({ countType: current.count_type, scopeTypes, lines })) {
+        throw new AppError(400, `No stock for this scope in ${warehouse[0].warehouse_name}; nothing to count.`);
+      }
 
       const { rows } = await client.query(
         `UPDATE cycle_count_hdr h SET
@@ -784,23 +784,92 @@ exports.closePlan = async (req, res) => {
 // PLANS: READ
 // ======================================================
 
-const PLAN_LIST_STATS = `
+const planListStats = (assignableParam) => `
   LEFT JOIN LATERAL (
     SELECT COUNT(*)::int AS line_count,
            COUNT(*) FILTER (WHERE d.counted_qty IS NOT NULL AND d.count_status <> 'Recount')::int AS counted_lines,
+           COUNT(*) FILTER (WHERE d.counted_qty IS NOT NULL AND d.count_status <> 'Recount' AND d.variance_qty = 0)::int AS matched_lines,
            COUNT(*) FILTER (WHERE d.variance_qty <> 0)::int AS variance_lines,
            COUNT(*) FILTER (WHERE d.recount_required)::int AS breach_lines,
+           COUNT(*) FILTER (WHERE d.recount_round = 0 AND d.assignment_id IS NULL)::int AS unassigned_lines,
+           CASE WHEN COUNT(*) = 0 THEN NULL ELSE COUNT(DISTINCT d.item_id)::int END AS sku_count,
            COALESCE(SUM(d.variance_value), 0)::float8 AS net_variance_value,
-           COALESCE(SUM(ABS(d.variance_value)), 0)::float8 AS abs_variance_value
+           COALESCE(SUM(ABS(d.variance_value)), 0)::float8 AS abs_variance_value,
+           SUM(d.variance_qty)::float8 AS variance_qty,
+           SUM(d.variance_value)::float8 AS variance_value
     FROM cycle_count_dtl d
     WHERE d.cycle_count_id = h.cycle_count_id
   ) stats ON true
   LEFT JOIN LATERAL (
     SELECT COUNT(*) FILTER (WHERE t.recount_round = 0)::int AS counters,
-           COUNT(*) FILTER (WHERE t.assignment_status IN ('Assigned', 'In Progress'))::int AS open_tasks
+           COUNT(*) FILTER (WHERE t.assignment_status IN ('Assigned', 'In Progress'))::int AS open_tasks,
+           COALESCE(
+             array_agg(tu.name ORDER BY tu.name) FILTER (WHERE t.recount_round = 0 AND tu.name IS NOT NULL),
+             '{}'
+           ) AS assigned_user_names
     FROM cycle_count_task_assignments t
+    LEFT JOIN user_master tu ON tu.id = t.assigned_user_id
     WHERE t.cycle_count_id = h.cycle_count_id AND t.assignment_status <> 'Cancelled'
-  ) tasks ON true`;
+  ) tasks ON true
+  LEFT JOIN LATERAL (
+    SELECT COUNT(*)::int AS scope_count,
+           CASE WHEN COUNT(DISTINCT s.scope_type) > 1 THEN 'MIXED' ELSE MIN(s.scope_type) END AS scope_kind,
+           COALESCE(
+             (array_agg(sl.label ORDER BY s.scope_type, sl.label) FILTER (WHERE sl.label IS NOT NULL))[1:3],
+             '{}'
+           ) AS scope_labels,
+           COALESCE(array_agg(DISTINCT s.scope_type), '{}') AS scope_types
+    FROM cycle_count_scope s
+    LEFT JOIN warehouse_zones z ON z.zone_id = s.zone_id
+    LEFT JOIN warehouse_racks r ON r.rack_id = s.rack_id
+    LEFT JOIN warehouse_bins b ON b.bin_id = s.bin_id
+    LEFT JOIN items i ON i.id = s.item_id
+    CROSS JOIN LATERAL (SELECT COALESCE(b.bin_code, r.rack_name, z.zone_name, i.item_code, s.category) AS label) sl
+    WHERE s.cycle_count_id = h.cycle_count_id
+  ) sc ON true
+  LEFT JOIN LATERAL (
+    SELECT CASE WHEN x.bin_id IS NOT NULL THEN 'BIN' ELSE 'ITEM' END AS assigned_type
+    FROM cycle_count_assignment_targets x
+    WHERE x.cycle_count_id = h.cycle_count_id
+    LIMIT 1
+  ) asg ON true
+  LEFT JOIN LATERAL (
+    SELECT COUNT(*)::int AS unassigned_bins,
+           COUNT(*) FILTER (
+             WHERE EXISTS (SELECT 1 FROM cycle_count_dtl d WHERE d.cycle_count_id = h.cycle_count_id AND d.bin_id = b.bin_id)
+           )::int AS unassigned_bins_with_lines
+    FROM warehouse_zones z
+    JOIN warehouse_aisles a ON a.zone_id = z.zone_id
+    JOIN warehouse_racks r ON r.aisle_id = a.aisle_id
+    JOIN warehouse_bins b ON b.rack_id = r.rack_id
+    WHERE h.count_status = ANY(${assignableParam})
+      AND ${LOCATION_SCOPE_FILTER}
+      AND NOT EXISTS (
+        SELECT 1 FROM cycle_count_assignment_targets x WHERE x.cycle_count_id = h.cycle_count_id AND x.bin_id = b.bin_id
+      )
+  ) ub ON true
+  LEFT JOIN LATERAL (
+    SELECT COUNT(*)::int AS unassigned_items
+    FROM (
+      SELECT d.item_id FROM cycle_count_dtl d WHERE d.cycle_count_id = h.cycle_count_id
+      UNION
+      SELECT s.item_id FROM cycle_count_scope s WHERE s.cycle_count_id = h.cycle_count_id AND s.scope_type = 'ITEM'
+    ) e
+    WHERE h.count_status = ANY(${assignableParam})
+      AND NOT EXISTS (
+        SELECT 1 FROM cycle_count_assignment_targets x WHERE x.cycle_count_id = h.cycle_count_id AND x.item_id = e.item_id
+      )
+  ) ui ON true`;
+
+const PLAN_VISIBLE_STATS = `
+  LEFT JOIN LATERAL (
+    SELECT COUNT(*) FILTER (WHERE d.counted_qty IS NOT NULL AND d.count_status <> 'Recount')::int AS counted_lines,
+           COUNT(*) FILTER (WHERE d.counted_qty IS NOT NULL AND d.count_status <> 'Recount' AND d.variance_qty = 0)::int AS matched_lines,
+           SUM(d.variance_qty) AS variance_qty,
+           SUM(d.variance_value) AS variance_value
+    FROM cycle_count_dtl d
+    WHERE d.cycle_count_id = h.cycle_count_id
+  ) vs ON true`;
 
 const buildPlanFilters = (query, { includeStatus }) => {
   const values = [];
@@ -832,8 +901,31 @@ const buildPlanFilters = (query, { includeStatus }) => {
   }
   if (!isBlank(query.search)) {
     values.push(likePattern(query.search));
+    const param = `$${values.length}`;
+    values.push(countTypesMatching(query.search));
+    const typeParam = `$${values.length}`;
     conditions.push(
-      `(h.count_number ILIKE $${values.length} OR w.warehouse_name ILIKE $${values.length} OR w.warehouse_code ILIKE $${values.length})`
+      `(h.count_number ILIKE ${param} OR w.warehouse_name ILIKE ${param} OR w.warehouse_code ILIKE ${param}
+        OR h.count_type ILIKE ${param}
+        OR h.count_type = ANY(${typeParam}::text[])
+        OR EXISTS (
+          SELECT 1
+          FROM cycle_count_task_assignments st
+          JOIN user_master su ON su.id = st.assigned_user_id
+          WHERE st.cycle_count_id = h.cycle_count_id AND st.recount_round = 0
+            AND st.assignment_status <> 'Cancelled' AND su.name ILIKE ${param}
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM cycle_count_scope ss
+          LEFT JOIN warehouse_zones sz ON sz.zone_id = ss.zone_id
+          LEFT JOIN warehouse_racks sr ON sr.rack_id = ss.rack_id
+          LEFT JOIN warehouse_bins sb ON sb.bin_id = ss.bin_id
+          LEFT JOIN items si ON si.id = ss.item_id
+          WHERE ss.cycle_count_id = h.cycle_count_id
+            AND (sz.zone_name ILIKE ${param} OR sr.rack_name ILIKE ${param} OR sb.bin_code ILIKE ${param}
+              OR si.item_code ILIKE ${param} OR si.item_name ILIKE ${param} OR ss.category ILIKE ${param})
+        ))`
     );
   }
 
@@ -846,14 +938,36 @@ exports.getPlans = async (req, res) => {
     const counts = buildPlanFilters(req.query, { includeStatus: false });
     const list = buildPlanFilters(req.query, { includeStatus: true });
 
-    const { rows: statusRows } = await pool.query(
-      `SELECT h.count_status, COUNT(*)::int AS total
-       FROM cycle_count_hdr h
-       JOIN warehouses w ON w.warehouse_id = h.warehouse_id
-       ${counts.where}
-       GROUP BY h.count_status`,
-      counts.values
-    );
+    const visibleValues = [...list.values, COUNTING_STATUSES, Boolean(req.permissions.manage), req.user.id];
+    const [{ rows: statusRows }, { rows: visibleRows }] = await Promise.all([
+      pool.query(
+        `SELECT h.count_status, COUNT(*)::int AS total
+         FROM cycle_count_hdr h
+         JOIN warehouses w ON w.warehouse_id = h.warehouse_id
+         ${counts.where}
+         GROUP BY h.count_status`,
+        counts.values
+      ),
+      pool.query(
+        `SELECT ROUND(AVG(vs.matched_lines * 100.0 / vs.counted_lines) FILTER (WHERE vs.counted_lines > 0), 2)::float8
+                  AS avg_accuracy_percent,
+                COALESCE(SUM(vs.variance_qty), 0)::float8 AS total_variance_qty,
+                COALESCE(SUM(vs.variance_value), 0)::float8 AS total_variance_value
+         FROM cycle_count_hdr h
+         JOIN warehouses w ON w.warehouse_id = h.warehouse_id
+         ${PLAN_VISIBLE_STATS}
+         ${list.where ? `${list.where} AND` : "WHERE"} (
+           h.count_mode <> 'Blind'
+           OR NOT (h.count_status = ANY($${visibleValues.length - 2}))
+           OR ($${visibleValues.length - 1} AND NOT EXISTS (
+             SELECT 1 FROM cycle_count_task_assignments vt
+             WHERE vt.cycle_count_id = h.cycle_count_id AND vt.assigned_user_id = $${visibleValues.length}
+               AND vt.assignment_status <> 'Cancelled'
+           ))
+         )`,
+        visibleValues
+      ),
+    ]);
     const byStatus = Object.fromEntries(PLAN_STATUSES.map((status) => [status, 0]));
     statusRows.forEach((row) => {
       byStatus[row.count_status] = row.total;
@@ -861,7 +975,7 @@ exports.getPlans = async (req, res) => {
     const allTotal = statusRows.reduce((sum, row) => sum + row.total, 0);
     const total = PLAN_STATUSES.includes(req.query.status) ? byStatus[req.query.status] : allTotal;
 
-    const values = [...list.values, limit, offset, req.user.id];
+    const values = [...list.values, limit, offset, req.user.id, ASSIGNABLE_STATUSES];
     const { rows } = await pool.query(
       `WITH page AS (
          SELECT h.cycle_count_id, h.created_at
@@ -869,40 +983,71 @@ exports.getPlans = async (req, res) => {
          JOIN warehouses w ON w.warehouse_id = h.warehouse_id
          ${list.where}
          ORDER BY h.created_at DESC, h.cycle_count_id
-         LIMIT $${values.length - 2} OFFSET $${values.length - 1}
+         LIMIT $${values.length - 3} OFFSET $${values.length - 2}
        )
        SELECT h.cycle_count_id, h.count_number, h.count_type, h.count_status, h.approval_status,
               h.plan_date::text AS plan_date, h.frequency, h.count_mode, h.warehouse_id,
               w.warehouse_code, w.warehouse_name, h.total_bins, h.total_items,
               h.tolerance_percent::float8 AS tolerance_percent, h.created_at, h.updated_at,
               h.released_at, h.submitted_at, h.approved_at, h.posted_at, h.closed_at,
-              h.approval_remarks, h.recount_enabled, h.adjustment_allowed, cu.name AS created_by_name,
-              stats.line_count, stats.counted_lines, stats.variance_lines, stats.breach_lines,
-              stats.net_variance_value, stats.abs_variance_value, tasks.counters, tasks.open_tasks,
+              h.approval_remarks, h.recount_enabled, h.adjustment_allowed, h.freeze_movements, cu.name AS created_by_name,
+              stats.line_count, stats.counted_lines, stats.matched_lines, stats.variance_lines, stats.breach_lines,
+              stats.unassigned_lines, stats.sku_count, stats.net_variance_value, stats.abs_variance_value,
+              stats.variance_qty, stats.variance_value,
+              tasks.counters, tasks.open_tasks, tasks.assigned_user_names,
+              sc.scope_kind, sc.scope_labels, sc.scope_count, sc.scope_types, asg.assigned_type,
+              ub.unassigned_bins, ub.unassigned_bins_with_lines, ui.unassigned_items,
               EXISTS (
                 SELECT 1 FROM cycle_count_task_assignments ut
-                WHERE ut.cycle_count_id = h.cycle_count_id AND ut.assigned_user_id = $${values.length}
+                WHERE ut.cycle_count_id = h.cycle_count_id AND ut.assigned_user_id = $${values.length - 1}
                   AND ut.assignment_status <> 'Cancelled'
               ) AS is_counter
        FROM page p
        JOIN cycle_count_hdr h ON h.cycle_count_id = p.cycle_count_id
        JOIN warehouses w ON w.warehouse_id = h.warehouse_id
        LEFT JOIN user_master cu ON cu.id = h.created_by
-       ${PLAN_LIST_STATS}
+       ${planListStats(`$${values.length}`)}
        ORDER BY p.created_at DESC, p.cycle_count_id`,
       values
     );
 
     return res.json({
       success: true,
-      data: rows.map((plan) => {
-        const access = { role: req.user.role, isCounter: plan.is_counter };
-        const row = { ...plan, actions: actionsFor(plan, access) };
+      data: rows.map(({ matched_lines, scope_types, assigned_type, unassigned_bins, unassigned_bins_with_lines, unassigned_items, ...plan }) => {
+        const access = { permissions: req.permissions, isCounter: plan.is_counter };
+        const assignmentType = defaultAssignmentType({ existingType: assigned_type, scopeTypes: scope_types });
+        let unassignedTargets = unassigned_items;
+        if (assignmentType === "BIN") {
+          unassignedTargets = includeEmptyBinsDefault({ countType: plan.count_type, scopeTypes: scope_types })
+            ? unassigned_bins
+            : unassigned_bins_with_lines;
+        }
+        const row = {
+          ...plan,
+          accuracy_percent: accuracyPercent(matched_lines, plan.counted_lines),
+          assignment_type: assignmentType,
+          unassigned_targets: unassignedTargets,
+          assign_status: assignStatusFor({
+            unassignedLines: plan.unassigned_lines,
+            unassignedTargets,
+            hasTask: plan.counters > 0,
+          }),
+          actions: actionsFor(plan, access),
+        };
         return canSeeSystemQty(plan, access)
           ? row
-          : { ...row, variance_lines: null, breach_lines: null, net_variance_value: null, abs_variance_value: null };
+          : {
+              ...row,
+              variance_lines: null,
+              breach_lines: null,
+              net_variance_value: null,
+              abs_variance_value: null,
+              variance_qty: null,
+              variance_value: null,
+              accuracy_percent: null,
+            };
       }),
-      summary: { total: allTotal, byStatus },
+      summary: { total: allTotal, byStatus, ...visibleRows[0] },
       pagination: pagination(page, limit, total),
     });
   } catch (error) {
@@ -936,7 +1081,7 @@ exports.getPlanById = async (req, res) => {
     }
     const plan = rows[0];
 
-    const [scope, stats, tasks, isCounter] = await Promise.all([
+    const [scope, stats, tasks, isCounter, lockedBins] = await Promise.all([
       pool.query(
         `SELECT s.scope_id, s.scope_type, s.zone_id, z.zone_name, s.rack_id, r.rack_name, s.bin_id, b.bin_code,
                 s.item_id, i.item_code, i.item_name, s.category
@@ -977,9 +1122,10 @@ exports.getPlanById = async (req, res) => {
         [planId]
       ),
       isPlanCounter(pool, planId, req.user.id),
+      isBinLockActive(plan) ? countPlanLockedBins(pool, planId) : 0,
     ]);
 
-    const access = { role: req.user.role, isCounter };
+    const access = { permissions: req.permissions, isCounter };
     const showSystemQty = canSeeSystemQty(plan, access);
     const lineStats = stats.rows[0];
     if (!showSystemQty) {
@@ -996,6 +1142,7 @@ exports.getPlanById = async (req, res) => {
         ...plan,
         scope: scope.rows,
         stats: { ...lineStats, ...tasks.rows[0] },
+        locked_bins: lockedBins,
         can_see_system_qty: showSystemQty,
         is_counter: isCounter,
         actions: actionsFor(plan, access),
@@ -1023,7 +1170,7 @@ exports.getPlanLines = async (req, res) => {
   try {
     const plan = await getPlan(pool, req.params.id);
     const isCounter = await isPlanCounter(pool, plan.cycle_count_id, req.user.id);
-    const showSystemQty = canSeeSystemQty(plan, { role: req.user.role, isCounter });
+    const showSystemQty = canSeeSystemQty(plan, { permissions: req.permissions, isCounter });
     const { page, limit, offset } = parsePaging(req.query, 50, 200);
 
     const values = [plan.cycle_count_id];
@@ -1108,7 +1255,7 @@ exports.getPlanLines = async (req, res) => {
 exports.getPlanHistory = async (req, res) => {
   try {
     const planId = requireUuidParam(req.params.id, "plan");
-    const { page, limit, offset } = parsePaging(req.query, 50, 200);
+    const { page, limit, offset } = parsePaging(req.query, 20, 200);
     const { rows } = await pool.query(
       `SELECT history_id, action, previous_status, new_status, remarks, details,
               action_by, action_by_name, action_at, cycle_count_dtl_id,

@@ -1,9 +1,16 @@
 import type {
   ApiList,
   ApiOne,
+  CcAssignableBin,
+  CcAssignableItem,
+  CcAssignInput,
+  CcAssignment,
+  CcCounter,
   CcItem,
   CcMe,
   CcOptions,
+  CcPermissionGrant,
+  CcPermissionMatrix,
   CcPlanDetail,
   CcPlanHistoryRow,
   CcPlanInput,
@@ -11,14 +18,21 @@ import type {
   CcPlanListSummary,
   CcBin,
   CcRack,
+  CcReasonCode,
   CcSettings,
+  CcSettingsHistoryRow,
+  CcSettingsInput,
+  CcSplitInput,
+  CcSplitResult,
   CcWarehouse,
+  CcWarehouseSettings,
   CcZone,
 } from "@/types/cycleCount";
 
 const API_BASE = `${(process.env.NEXT_PUBLIC_API_URL || "").replace(/\/+$/, "")}/api/cycle-count`;
 const TOKEN_KEY = "sims_token";
 const USER_KEY = "sims_user";
+const EXPORT_PAGE_SIZE = 100;
 const NETWORK_MESSAGE = "Cannot reach the server. Check that the backend is running and try again.";
 const SESSION_MESSAGE = "Your session has ended. Please sign in again.";
 
@@ -108,10 +122,28 @@ export const ccApi = {
   items: (query: { search?: string; category?: string; limit?: number }, signal?: AbortSignal) =>
     request<ApiOne<CcItem[]>>("/lookups/items", { query, signal }),
   categories: (signal?: AbortSignal) => request<ApiOne<string[]>>("/lookups/categories", { signal }),
+  counters: (signal?: AbortSignal) => request<ApiOne<CcCounter[]> & { roles: string[] }>("/lookups/counters", { signal }),
 
-  settings: (warehouseId?: string, signal?: AbortSignal) =>
-    request<ApiOne<CcSettings>>("/settings", { query: { warehouse_id: warehouseId }, signal }),
-  saveSettings: (body: CcSettings) => request<ApiOne<CcSettings> & { message: string }>("/settings", { method: "PUT", body }),
+  settings: (signal?: AbortSignal) => request<ApiOne<CcSettings>>("/settings", { signal }),
+  saveSettings: (body: CcSettingsInput) => request<ApiOne<CcSettings> & { message: string }>("/settings", { method: "PUT", body }),
+  effectiveSettings: (warehouseId: string, signal?: AbortSignal) =>
+    request<ApiOne<CcSettings>>("/settings/effective", { query: { warehouse_id: warehouseId }, signal }),
+  warehouseSettings: (signal?: AbortSignal) => request<ApiOne<CcWarehouseSettings[]>>("/settings/warehouses", { signal }),
+  saveWarehouseSettings: (warehouseId: string, body: Partial<CcSettingsInput>) =>
+    request<ApiOne<CcSettings>>(`/settings/warehouses/${encodeURIComponent(warehouseId)}`, { method: "PUT", body }),
+  removeWarehouseSettings: (warehouseId: string) =>
+    request<ApiOne<CcSettings>>(`/settings/warehouses/${encodeURIComponent(warehouseId)}`, { method: "DELETE" }),
+  settingsHistory: (query: Query, signal?: AbortSignal) => request<ApiList<CcSettingsHistoryRow>>("/settings/history", { query, signal }),
+
+  permissions: (signal?: AbortSignal) => request<ApiOne<CcPermissionMatrix>>("/permissions", { signal }),
+  savePermissions: (grants: CcPermissionGrant[]) =>
+    request<ApiOne<CcPermissionMatrix>>("/permissions", { method: "PUT", body: { grants } }),
+
+  reasonCodes: (signal?: AbortSignal) => request<ApiOne<CcReasonCode[]>>("/reason-codes", { query: { include_inactive: true }, signal }),
+  createReasonCode: (body: { reason_code: string; reason_name: string; sort_order: number }) =>
+    request<ApiOne<CcReasonCode>>("/reason-codes", { method: "POST", body }),
+  updateReasonCode: (code: string, body: { reason_name?: string; sort_order?: number; is_active?: boolean }) =>
+    request<ApiOne<CcReasonCode>>(`/reason-codes/${encodeURIComponent(code)}`, { method: "PUT", body }),
 
   plans: (query: Query, signal?: AbortSignal) =>
     request<ApiList<CcPlanListRow> & { summary: CcPlanListSummary }>("/plans", { query, signal }),
@@ -127,4 +159,38 @@ export const ccApi = {
     request<{ success: boolean; message: string }>(`/plans/${encodeURIComponent(id)}/release`, { method: "POST" }),
   closePlan: (id: string, remarks: string) =>
     request<{ success: boolean; message: string }>(`/plans/${encodeURIComponent(id)}/close`, { method: "POST", body: { remarks } }),
+
+  assignments: (planId: string, signal?: AbortSignal) =>
+    request<ApiOne<CcAssignment[]>>(`/plans/${encodeURIComponent(planId)}/assignments`, { signal }),
+  assignableBins: (planId: string, query: Query, signal?: AbortSignal) =>
+    request<ApiList<CcAssignableBin>>(`/plans/${encodeURIComponent(planId)}/assignable-bins`, { query, signal }),
+  assignableItems: (planId: string, query: Query, signal?: AbortSignal) =>
+    request<ApiList<CcAssignableItem>>(`/plans/${encodeURIComponent(planId)}/assignable-items`, { query, signal }),
+  createAssignment: (planId: string, body: CcAssignInput) =>
+    request<ApiOne<{ assignment_id: string; targets: number; lines: number }> & { message: string }>(`/plans/${encodeURIComponent(planId)}/assignments`, {
+      method: "POST",
+      body,
+    }),
+  splitAssignments: (planId: string, body: CcSplitInput) =>
+    request<ApiOne<CcSplitResult> & { message: string }>(`/plans/${encodeURIComponent(planId)}/assignments/split`, { method: "POST", body }),
+  reassignAssignment: (assignmentId: string, assignedUserId: number) =>
+    request<ApiOne<{ assignment_id: string }> & { message: string }>(`/assignments/${encodeURIComponent(assignmentId)}/reassign`, {
+      method: "POST",
+      body: { assigned_user_id: assignedUserId },
+    }),
+  cancelAssignment: (assignmentId: string) =>
+    request<ApiOne<{ assignment_id: string }> & { message: string }>(`/assignments/${encodeURIComponent(assignmentId)}`, { method: "DELETE" }),
 };
+
+export async function fetchAllPlans(query: Query) {
+  const all: CcPlanListRow[] = [];
+  let page = 1;
+  let pages = 1;
+  do {
+    const result = await ccApi.plans({ ...query, page, limit: EXPORT_PAGE_SIZE });
+    all.push(...result.data);
+    pages = result.pagination.totalPages;
+    page += 1;
+  } while (page <= pages);
+  return all;
+}

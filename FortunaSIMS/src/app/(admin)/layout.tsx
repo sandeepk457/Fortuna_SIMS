@@ -1,6 +1,7 @@
 "use client";
 
 import { useSidebar } from "@/context/SidebarContext";
+import AppFooter from "@/layout/AppFooter";
 import AppHeader from "@/layout/AppHeader";
 import AppSidebar from "@/layout/AppSidebar";
 import Backdrop from "@/layout/Backdrop";
@@ -133,13 +134,15 @@ export default function AdminLayout({
         <Backdrop />
 
         <div
-          className={`flex-1 transition-all duration-300 ease-in-out ${mainContentMargin}`}
+          className={`flex min-h-screen min-w-0 flex-1 flex-col transition-all duration-300 ease-in-out ${mainContentMargin}`}
         >
           <AppHeader />
 
-          <div className="p-4 mx-auto max-w-(--breakpoint-2xl) md:p-6">
+          <div className="w-full flex-1 p-4 md:p-6 2xl:px-8">
             {children}
           </div>
+
+          <AppFooter />
         </div>
       </div>
     </NextIntlClientProvider>

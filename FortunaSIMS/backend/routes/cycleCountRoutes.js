@@ -1,20 +1,21 @@
 const express = require("express");
 const router = express.Router();
 
-const { requireAuth, requireRole } = require("../middleware/auth");
-const { PERMISSIONS } = require("../utils/cycleCountRules");
+const { requireAuth } = require("../middleware/auth");
+const { attachPermissions, requirePermission } = require("../utils/cycleCountPermissions");
 const plans = require("../controllers/cycleCountPlanController");
 const tasks = require("../controllers/cycleCountTaskController");
 const approvals = require("../controllers/cycleCountApprovalController");
+const configuration = require("../controllers/cycleCountSettingsController");
 
-const manage = requireRole(...PERMISSIONS.manage);
-const count = requireRole(...PERMISSIONS.count);
-const reconcile = requireRole(...PERMISSIONS.reconcile);
-const approve = requireRole(...PERMISSIONS.approve);
-const post = requireRole(...PERMISSIONS.post);
-const settings = requireRole(...PERMISSIONS.settings);
+const manage = requirePermission("manage");
+const count = requirePermission("count");
+const reconcile = requirePermission("reconcile");
+const approve = requirePermission("approve");
+const post = requirePermission("post");
+const settings = requirePermission("settings");
 
-router.use(requireAuth);
+router.use(requireAuth, attachPermissions);
 
 // Session + lookups
 router.get("/me", plans.getMe);
@@ -26,8 +27,19 @@ router.get("/lookups/bins", plans.getBins);
 router.get("/lookups/items", plans.getItems);
 router.get("/lookups/categories", plans.getCategories);
 router.get("/lookups/counters", manage, plans.getCounters);
-router.get("/settings", plans.getSettings);
-router.put("/settings", settings, plans.updateSettings);
+router.get("/locked-bins", plans.getLockedBins);
+router.get("/settings", configuration.getSettings);
+router.put("/settings", settings, configuration.updateSettings);
+router.get("/settings/effective", configuration.getResolvedSettings);
+router.get("/settings/warehouses", settings, configuration.getWarehouseSettings);
+router.put("/settings/warehouses/:warehouseId", settings, configuration.saveWarehouseSettings);
+router.delete("/settings/warehouses/:warehouseId", settings, configuration.deleteWarehouseSettings);
+router.get("/settings/history", settings, configuration.getSettingsHistory);
+router.get("/permissions", settings, configuration.getPermissions);
+router.put("/permissions", settings, configuration.updatePermissions);
+router.get("/reason-codes", configuration.getReasonCodes);
+router.post("/reason-codes", settings, configuration.createReasonCode);
+router.put("/reason-codes/:code", settings, configuration.updateReasonCode);
 
 // Reports + queues
 router.get("/reports/audit", plans.getAuditReport);
@@ -41,6 +53,7 @@ router.put("/my-tasks/:assignmentId/counts", count, tasks.saveCounts);
 router.post("/my-tasks/:assignmentId/found-items", count, tasks.addFoundItem);
 router.post("/my-tasks/:assignmentId/submit", count, tasks.submitTask);
 router.delete("/assignments/:assignmentId", manage, tasks.cancelAssignment);
+router.post("/assignments/:assignmentId/reassign", manage, tasks.reassignAssignment);
 
 // Plans
 router.get("/plans", plans.getPlans);
@@ -58,6 +71,7 @@ router.get("/plans/:id/assignments", tasks.getAssignments);
 router.get("/plans/:id/assignable-bins", manage, tasks.getAssignableBins);
 router.get("/plans/:id/assignable-items", manage, tasks.getAssignableItems);
 router.post("/plans/:id/assignments", manage, tasks.createAssignment);
+router.post("/plans/:id/assignments/split", manage, tasks.splitAssignments);
 router.post("/plans/:id/recounts", manage, tasks.createRecount);
 
 // Reconciliation, approval, posting

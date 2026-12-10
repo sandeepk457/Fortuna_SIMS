@@ -791,7 +791,7 @@ const issueToVendor = async (poNo: string) => {
               <table className="w-full border-collapse text-sm">
                 <thead className="bg-gray-100 dark:bg-gray-800">
                   <tr>
-                    <th className="px-4 py-3 text-left">
+                    <th className="px-3 py-3 text-left">
                       PO No
                       <input
                         className="mt-2 w-full rounded border bg-white px-2 py-1 text-xs dark:border-gray-700 dark:bg-gray-900"
@@ -804,7 +804,7 @@ const issueToVendor = async (poNo: string) => {
                       />
                     </th>
 
-                    <th className="px-4 py-3 text-left">
+                    <th className="px-3 py-3 text-left">
                       Vendor
                       <input
                         className="mt-2 w-full rounded border bg-white px-2 py-1 text-xs dark:border-gray-700 dark:bg-gray-900"
@@ -817,7 +817,7 @@ const issueToVendor = async (poNo: string) => {
                       />
                     </th>
 
-                    <th className="px-4 py-3 text-left">
+                    <th className="px-3 py-3 text-left">
                       Buyer
                       <input
                         className="mt-2 w-full rounded border bg-white px-2 py-1 text-xs dark:border-gray-700 dark:bg-gray-900"
@@ -830,7 +830,7 @@ const issueToVendor = async (poNo: string) => {
                       />
                     </th>
 
-                    <th className="px-4 py-3 text-left">
+                    <th className="px-3 py-3 text-left">
                       Department
                       <select
                         className="mt-2 w-full rounded border bg-white px-2 py-1 text-xs dark:border-gray-700 dark:bg-gray-900"
@@ -851,12 +851,12 @@ const issueToVendor = async (poNo: string) => {
                       </select>
                     </th>
 
-                    <th className="px-4 py-3 text-left">
+                    <th className="px-3 py-3 text-left">
                       Priority
                       <div className="mt-2 text-xs text-gray-500 dark:text-gray-300">(from RFQ)</div>
                     </th>
 
-                    <th className="px-4 py-3 text-left">
+                    <th className="px-3 py-3 text-left">
                       Status
                       <select
                         className="mt-2 w-full rounded border bg-white px-2 py-1 text-xs dark:border-gray-700 dark:bg-gray-900"
@@ -879,18 +879,18 @@ const issueToVendor = async (poNo: string) => {
                       </select>
                     </th>
 
-                    <th className="px-4 py-3 text-left min-w-[240px]">
+                    <th className="px-3 py-3 text-left min-w-[148px]">
   <div className="font-semibold text-white">
     Created On
   </div>
 
   
   {/* Date Range */}
-  <div className="mt-2 grid grid-cols-2 gap-2">
+  <div className="mt-2 grid grid-cols-1 gap-1.5">
     <input
       type="date"
       title="Created From"
-      className="min-w-0 w-full rounded-md border border-gray-300 bg-white px-2 py-2 text-xs text-gray-800"
+      className="min-w-0 w-full rounded-md border border-gray-300 bg-white px-2 py-1 text-xs text-gray-800"
       value={createdFrom}
       onChange={(e) => {
         setCreatedFrom(e.target.value);
@@ -901,7 +901,7 @@ const issueToVendor = async (poNo: string) => {
     <input
       type="date"
       title="Created To"
-      className="min-w-0 w-full rounded-md border border-gray-300 bg-white px-2 py-2 text-xs text-gray-800"
+      className="min-w-0 w-full rounded-md border border-gray-300 bg-white px-2 py-1 text-xs text-gray-800"
       value={createdTo}
       onChange={(e) => {
         setCreatedTo(e.target.value);
@@ -911,23 +911,23 @@ const issueToVendor = async (poNo: string) => {
   </div>
 </th>
 
-                    <th className="px-4 py-3 text-left">Items</th>
-                    <th className="px-4 py-3 text-left">Grand Total</th>
-                    <th className="px-4 py-3 text-left">Actions</th>
+                    <th className="px-3 py-3 text-left">Items</th>
+                    <th className="px-3 py-3 text-left">Grand Total</th>
+                    <th className="px-3 py-3 text-left">Actions</th>
                   </tr>
                 </thead>
 
                 <tbody className="dark:text-gray-200">
                   {loading && (
                     <tr>
-                      <td colSpan={10} className="px-4 py-10 text-center text-gray-500">
+                      <td colSpan={10} className="px-3 py-10 text-center text-gray-500">
                         Loading purchase orders from database...
                       </td>
                     </tr>
                   )}
                   {!loading && loadError && (
                     <tr>
-                      <td colSpan={10} className="px-4 py-8 text-center text-red-600">
+                      <td colSpan={10} className="px-3 py-8 text-center text-red-600">
                         Failed to load purchase orders: {loadError}
                         <button className="ml-3 font-semibold underline" onClick={() => void fetchPurchaseOrders()}>
                           Retry
@@ -937,7 +937,7 @@ const issueToVendor = async (poNo: string) => {
                   )}
                   {!loading && !loadError && paginatedData.length === 0 && (
                     <tr>
-                      <td colSpan={10} className="px-4 py-10 text-center text-gray-500">
+                      <td colSpan={10} className="px-3 py-10 text-center text-gray-500">
                         No purchase orders found.
                       </td>
                     </tr>
@@ -947,9 +947,9 @@ const issueToVendor = async (poNo: string) => {
                       key={po.poNo}
                       className="border-b hover:bg-gray-50 dark:border-gray-800 dark:hover:bg-white/5"
                     >
-                      <td className="px-4 py-3 font-semibold">{po.poNo}</td>
+                      <td className="px-3 py-3 font-semibold">{po.poNo}</td>
 
-                      <td className="px-4 py-3">
+                      <td className="px-3 py-3">
                         <div className="font-semibold text-gray-900 dark:text-white">{po.vendorName}</div>
                         <div className="mt-1 text-xs text-gray-500 dark:text-gray-300">{po.vendorCode}</div>
                         <div className="mt-1 text-[11px] text-gray-500 dark:text-gray-300">
@@ -958,14 +958,14 @@ const issueToVendor = async (poNo: string) => {
                         </div>
                       </td>
 
-                      <td className="px-4 py-3">{po.buyer}</td>
-                      <td className="px-4 py-3">{po.department}</td>
+                      <td className="px-3 py-3">{po.buyer}</td>
+                      <td className="px-3 py-3">{po.department}</td>
 
-                      <td className="px-4 py-3">
+                      <td className="px-3 py-3">
                         <span className={priorityPill(po.priority)}>{po.priority}</span>
                       </td>
 
-                      <td className="px-4 py-3">
+                      <td className="px-3 py-3">
                         <span className={statusPill(po.status)}>{po.status}</span>
 
                         {po.status === "Pending Approval" && po.approvalRequired && (
@@ -982,11 +982,11 @@ const issueToVendor = async (poNo: string) => {
                         )}
                       </td>
 
-                      <td className="px-4 py-3">{po.createdOn}</td>
-                      <td className="px-4 py-3">{po.totalItems}</td>
-                      <td className="px-4 py-3 font-semibold">{formatMoney(po.grandTotal, po.currency)}</td>
+                      <td className="px-3 py-3">{po.createdOn}</td>
+                      <td className="px-3 py-3">{po.totalItems}</td>
+                      <td className="px-3 py-3 font-semibold">{formatMoney(po.grandTotal, po.currency)}</td>
 
-                      <td className="px-4 py-3 space-x-3">
+                      <td className="px-3 py-3 space-x-3">
                         <button
   type="button"
   className="font-semibold text-blue-600 hover:underline"
