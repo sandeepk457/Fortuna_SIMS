@@ -254,8 +254,6 @@ test("resolve settings: warehouse override wins, else global, else 503", () => {
 test("plan numbers: CC-YYYY-#### and PA-YYYY-####", () => {
   assert.equal(rules.formatPlanNumber(rules.planPrefix("Cycle"), 2026, 7), "CC-2026-0007");
   assert.equal(rules.formatPlanNumber(rules.planPrefix("Physical"), 2026, 12345), "PA-2026-12345");
-  assert.equal(rules.approvalDocumentType("Physical"), "PHYSICAL_AUDIT");
-  assert.equal(rules.approvalDocumentType("Cycle"), "CYCLE_COUNT");
 });
 
 test("input validation helpers", () => {

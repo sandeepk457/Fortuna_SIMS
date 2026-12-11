@@ -40,13 +40,13 @@ const attachPermissions = async (req, res, next) => {
   return next();
 };
 
-const requirePermission = (permission) => async (req, res, next) => {
+const requirePermission = (...permissions) => async (req, res, next) => {
   try {
     await ensurePermissions(req);
   } catch (error) {
     return sendError(res, error, "Failed to load permissions.");
   }
-  if (!req.permissions[permission]) {
+  if (!permissions.some((permission) => req.permissions[permission])) {
     return res.status(403).json({
       success: false,
       message: "You do not have permission for this action.",

@@ -1,5 +1,5 @@
 const pool = require("../config/db");
-const { AppError, isUuid, resolveSettings } = require("./cycleCountRules");
+const { AppError, isUuid, resolveSettings, OPEN_TASK_STATUSES, formatPlanNumber } = require("./cycleCountRules");
 
 const PG_ERROR_MESSAGES = {
   23505: [409, "This record already exists."],
@@ -183,6 +183,22 @@ const UNIT_COST_JOIN = `
     LIMIT 1
   ) cost ON true`;
 
+const OPEN_TASK_SQL = OPEN_TASK_STATUSES.map((status) => `'${status}'`).join(", ");
+
+const RECOUNT_DUE_SQL = `(d.variance_percent IS NOT NULL AND ABS(d.variance_percent) > h.tolerance_percent
+  AND d.count_status IN ('Counted', 'Recounted') AND h.recount_enabled AND d.recount_round < h.max_recount_rounds)`;
+
+const nextDocumentNumber = async (client, prefix) => {
+  const { rows } = await client.query(
+    `INSERT INTO cycle_count_number_counters (prefix, year, last_seq)
+     VALUES ($1, EXTRACT(YEAR FROM CURRENT_DATE)::smallint, 1)
+     ON CONFLICT (prefix, year) DO UPDATE SET last_seq = cycle_count_number_counters.last_seq + 1
+     RETURNING year, last_seq`,
+    [prefix]
+  );
+  return formatPlanNumber(prefix, rows[0].year, rows[0].last_seq);
+};
+
 const likePattern = (value) => `%${String(value).trim().slice(0, 100).replace(/[\\%_]/g, "\\$&")}%`;
 
 module.exports = {
@@ -202,5 +218,8 @@ module.exports = {
   LOCATION_SCOPE_FILTER,
   ITEM_SCOPE_FILTER,
   UNIT_COST_JOIN,
+  OPEN_TASK_SQL,
+  RECOUNT_DUE_SQL,
+  nextDocumentNumber,
   likePattern,
 };

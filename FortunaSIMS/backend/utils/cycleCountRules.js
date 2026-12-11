@@ -28,9 +28,18 @@ const LINE_STATUS = Object.freeze({
 const ASSIGNMENT_STATUS = Object.freeze({
   ASSIGNED: "Assigned",
   IN_PROGRESS: "In Progress",
+  PAUSED: "Paused",
   SUBMITTED: "Submitted",
   CANCELLED: "Cancelled",
 });
+
+const OPEN_TASK_STATUSES = [ASSIGNMENT_STATUS.ASSIGNED, ASSIGNMENT_STATUS.IN_PROGRESS, ASSIGNMENT_STATUS.PAUSED];
+
+const TASK_CLOSED_STATUS = "Closed";
+
+const TASK_DISPLAY_STATUSES = [...OPEN_TASK_STATUSES, ASSIGNMENT_STATUS.SUBMITTED, TASK_CLOSED_STATUS];
+
+const TASK_NUMBER_PREFIX = "CCT";
 
 const ASSIGN_STATUS = Object.freeze({
   NOT_ASSIGNED: "Not Assigned",
@@ -187,7 +196,77 @@ const BIN_LOCK_STATUSES = [
 const canSeeSystemQty = (plan, { permissions, isCounter }) =>
   plan.count_mode !== "Blind" ||
   !COUNTING_STATUSES.includes(plan.count_status) ||
-  (Boolean(permissions && permissions.manage) && !isCounter);
+  (Boolean(permissions && (permissions.manage || permissions.reconcile || permissions.approve)) && !isCounter);
+
+const TASK_CLOSED_PLAN_STATUSES = [PLAN_STATUS.POSTED, PLAN_STATUS.CLOSED];
+
+const taskDisplayStatus = (assignmentStatus, planStatus) =>
+  TASK_CLOSED_PLAN_STATUSES.includes(planStatus) ? TASK_CLOSED_STATUS : assignmentStatus;
+
+const TASK_DONE_STATUSES = [ASSIGNMENT_STATUS.SUBMITTED, TASK_CLOSED_STATUS];
+
+const taskProgress = (linesCounted, linesTotal, displayStatus) => {
+  if (linesTotal > 0) return Math.round((linesCounted * 100) / linesTotal);
+  return TASK_DONE_STATUSES.includes(displayStatus) ? 100 : 0;
+};
+
+const taskActions = ({ isOwner, assignmentStatus, planStatus, recountRound, linesTotal, linesCounted }) => {
+  const pending = Math.max((linesTotal || 0) - (linesCounted || 0), 0);
+  const canEdit = Boolean(isOwner) && OPEN_TASK_STATUSES.includes(assignmentStatus) && COUNTING_STATUSES.includes(planStatus);
+  return {
+    pending,
+    can_edit: canEdit,
+    can_pause: canEdit && assignmentStatus === ASSIGNMENT_STATUS.IN_PROGRESS,
+    can_submit: canEdit && pending === 0,
+    can_add_found: canEdit && recountRound === 0,
+  };
+};
+
+const scopeSummary = (from, to) => {
+  if (!from) return null;
+  return !to || from === to ? from : `${from} → ${to}`;
+};
+
+const summarizeTasks = (rows) => {
+  const byStatus = Object.fromEntries(TASK_DISPLAY_STATUSES.map((status) => [status, 0]));
+  let total = 0;
+  let progressSum = 0;
+  (rows || []).forEach((row) => {
+    byStatus[row.display_status] = (byStatus[row.display_status] || 0) + row.tasks;
+    total += row.tasks;
+    progressSum += (Number(row.progress_sum) || 0) + taskProgress(0, 0, row.display_status) * (row.empty_tasks || 0);
+  });
+  return { total, byStatus, avgProgress: total ? round(progressSum / total, 2) : 0 };
+};
+
+const parseOptionalText = (value, maxLength) => (value === undefined ? undefined : cleanText(value, maxLength));
+
+const parseTaskFilters = (query = {}) => {
+  const filters = { search: null, warehouseId: null, status: null, assignedUserId: null };
+  if (!isBlank(query.search)) {
+    filters.search = String(query.search).trim().slice(0, 100);
+  }
+  if (!isBlank(query.warehouse_id)) {
+    if (!isUuid(query.warehouse_id)) {
+      throw new AppError(400, "Warehouse is not valid.");
+    }
+    filters.warehouseId = query.warehouse_id;
+  }
+  if (!isBlank(query.status) && query.status !== "All") {
+    if (!TASK_DISPLAY_STATUSES.includes(query.status)) {
+      throw new AppError(400, `Task status must be one of: ${TASK_DISPLAY_STATUSES.join(", ")}.`);
+    }
+    filters.status = query.status;
+  }
+  if (!isBlank(query.assigned_user_id)) {
+    const id = Number(query.assigned_user_id);
+    if (!Number.isInteger(id) || id <= 0) {
+      throw new AppError(400, "Assignee is not valid.");
+    }
+    filters.assignedUserId = id;
+  }
+  return filters;
+};
 
 const actionsFor = (plan, { permissions, isCounter }) => {
   const status = plan.count_status;
@@ -250,6 +329,295 @@ const isHighValueMismatch = (varianceQty, varianceValue, highValueThreshold) =>
 const isRecountRequired = ({ varianceQty, variancePercent, varianceValue }, plan) =>
   isToleranceBreach(variancePercent, plan.tolerance_percent) ||
   isHighValueMismatch(varianceQty, varianceValue, plan.high_value_threshold);
+
+const RECOUNT_QUEUE_STATUSES = ["Queued", "Assigned", "In-Recount", "Resolved", "Closed"];
+const RECOUNT_SEVERITIES = ["Low", "Medium", "High", "Critical"];
+const RECOUNT_HIGH_FACTOR = 2;
+const RECOUNT_CLOSED_PLAN_STATUSES = [
+  PLAN_STATUS.RECONCILED,
+  PLAN_STATUS.PENDING_APPROVAL,
+  PLAN_STATUS.APPROVED,
+  PLAN_STATUS.POSTED,
+  PLAN_STATUS.CLOSED,
+];
+
+const recountQueueStatus = (assignmentStatus, planStatus) => {
+  if (!assignmentStatus) return "Queued";
+  if (RECOUNT_CLOSED_PLAN_STATUSES.includes(planStatus)) return "Closed";
+  if (assignmentStatus === ASSIGNMENT_STATUS.ASSIGNED) return "Assigned";
+  if ([ASSIGNMENT_STATUS.IN_PROGRESS, ASSIGNMENT_STATUS.PAUSED].includes(assignmentStatus)) return "In-Recount";
+  return "Resolved";
+};
+
+const recountSeverity = ({ varianceQty, variancePercent, varianceValue }, plan) => {
+  if (isHighValueMismatch(varianceQty, varianceValue, plan.high_value_threshold)) return "Critical";
+  if (isToleranceBreach(variancePercent, Number(plan.tolerance_percent) * RECOUNT_HIGH_FACTOR)) return "High";
+  if (isToleranceBreach(variancePercent, plan.tolerance_percent)) return "Medium";
+  return "Low";
+};
+
+const parseRecountQueueFilters = (query = {}) => {
+  const filters = { search: null, warehouseId: null, status: null, severity: null };
+  if (!isBlank(query.search)) {
+    filters.search = String(query.search).trim().slice(0, 100);
+  }
+  if (!isBlank(query.warehouse_id)) {
+    if (!isUuid(query.warehouse_id)) {
+      throw new AppError(400, "Warehouse is not valid.");
+    }
+    filters.warehouseId = query.warehouse_id;
+  }
+  if (!isBlank(query.status) && query.status !== "All") {
+    if (!RECOUNT_QUEUE_STATUSES.includes(query.status)) {
+      throw new AppError(400, `Queue status must be one of: ${RECOUNT_QUEUE_STATUSES.join(", ")}.`);
+    }
+    filters.status = query.status;
+  }
+  if (!isBlank(query.severity) && query.severity !== "All") {
+    if (!RECOUNT_SEVERITIES.includes(query.severity)) {
+      throw new AppError(400, `Severity must be one of: ${RECOUNT_SEVERITIES.join(", ")}.`);
+    }
+    filters.severity = query.severity;
+  }
+  return filters;
+};
+
+const summarizeRecountQueue = (rows) => {
+  const byStatus = Object.fromEntries(RECOUNT_QUEUE_STATUSES.map((status) => [status, 0]));
+  let total = 0;
+  let highOrCritical = 0;
+  let absSum = 0;
+  (rows || []).forEach((row) => {
+    byStatus[row.queue_status] = (byStatus[row.queue_status] || 0) + row.rows;
+    total += row.rows;
+    highOrCritical += row.high_or_critical || 0;
+    absSum += Number(row.abs_variance_sum) || 0;
+  });
+  return { total, byStatus, highOrCritical, avgAbsVariance: total ? round(absSum / total, 2) : 0 };
+};
+
+const RECON_STATUS_BY_ACTION = Object.freeze({ Accept: "Accepted", Adjust: "Adjusted", Reject: "Rejected" });
+const RECON_PENDING = "Pending";
+const RECON_STATUSES = [RECON_PENDING, ...Object.values(RECON_STATUS_BY_ACTION)];
+const LINE_RECOUNT_NONE = "Not Required";
+const LINE_RECOUNT_STATUSES = [LINE_RECOUNT_NONE, ...RECOUNT_QUEUE_STATUSES];
+const RECONCILIATION_PLAN_STATUSES = [PLAN_STATUS.IN_PROGRESS, PLAN_STATUS.RECONCILED];
+
+const parseChoice = (value, choices, label) => {
+  if (isBlank(value) || value === "All") return null;
+  if (!choices.includes(value)) {
+    throw new AppError(400, `${label} must be one of: ${choices.join(", ")}.`);
+  }
+  return value;
+};
+
+const parseFlag = (value, label) => {
+  const flag = parseBoolean(value, false);
+  if (flag === undefined) {
+    throw new AppError(400, `${label} must be true or false.`);
+  }
+  return flag;
+};
+
+const parseVarianceFilters = (query = {}) => {
+  const ids = {};
+  [["warehouse_id", "Warehouse"], ["plan_id", "Plan"]].forEach(([key, label]) => {
+    if (!isBlank(query[key]) && !isUuid(query[key])) {
+      throw new AppError(400, `${label} is not valid.`);
+    }
+    ids[key] = isBlank(query[key]) ? null : query[key];
+  });
+  return {
+    search: isBlank(query.search) ? null : String(query.search).trim().slice(0, 100),
+    warehouseId: ids.warehouse_id,
+    planId: ids.plan_id,
+    planStatus: parseChoice(query.plan_status, PLAN_STATUSES, "Plan status"),
+    reconStatus: parseChoice(query.recon_status, RECON_STATUSES, "Recon status"),
+    recountStatus: parseChoice(query.recount_status, LINE_RECOUNT_STATUSES, "Recount status"),
+    onlyVariance: parseFlag(query.only_variance, "Only Variance"),
+    breach: parseFlag(query.breach, "Tolerance Breach"),
+    recountOnly: parseFlag(query.recount_only, "Recount only"),
+  };
+};
+
+const summarizeVariance = (row = {}) => {
+  const pick = (keys) => Object.fromEntries(keys.map((key) => [key, Number(row[key]) || 0]));
+  return {
+    total: Number(row.total) || 0,
+    ...pick(["variance_lines", "breach_lines", "high_value_lines", "found_stock_lines", "undecided_lines", "recount_due_lines", "hidden_lines"]),
+    net_variance_qty: round(Number(row.net_variance_qty) || 0, 3),
+    net_variance_value: round(Number(row.net_variance_value) || 0, 2),
+    abs_variance_value: round(Number(row.abs_variance_value) || 0, 2),
+    byReconStatus: Object.fromEntries(RECON_STATUSES.map((status) => [status, Number((row.by_recon || {})[status]) || 0])),
+    byRecountStatus: Object.fromEntries(LINE_RECOUNT_STATUSES.map((status) => [status, Number((row.by_recount || {})[status]) || 0])),
+  };
+};
+
+const DECISION_BLOCKS = Object.freeze({
+  NO_PERMISSION: "no_permission",
+  PLAN_STATUS: "plan_status",
+  HIDDEN: "hidden",
+  NOT_COUNTED: "not_counted",
+  OPEN_TASK: "open_task",
+  RECOUNT_DUE: "recount_due",
+});
+
+const planDecisionBlock = ({ canReconcile, planStatus, showQty }) => {
+  if (!canReconcile) return DECISION_BLOCKS.NO_PERMISSION;
+  if (!isAllowedAction("saveReconciliation", planStatus)) return DECISION_BLOCKS.PLAN_STATUS;
+  if (!showQty) return DECISION_BLOCKS.HIDDEN;
+  return null;
+};
+
+const decisionBlock = ({ canReconcile, planStatus, showQty, countStatus, inOpenTask, recountDue }) => {
+  const planBlock = planDecisionBlock({ canReconcile, planStatus, showQty });
+  if (planBlock) return planBlock;
+  if (inOpenTask) return DECISION_BLOCKS.OPEN_TASK;
+  if (![LINE_STATUS.COUNTED, LINE_STATUS.RECOUNTED].includes(countStatus)) return DECISION_BLOCKS.NOT_COUNTED;
+  if (recountDue) return DECISION_BLOCKS.RECOUNT_DUE;
+  return null;
+};
+
+const APPROVAL_LIST_STATUSES = Object.values(APPROVAL_STATUS);
+const APPROVAL_LIST_PLAN_STATUSES = [PLAN_STATUS.PENDING_APPROVAL, PLAN_STATUS.APPROVED, PLAN_STATUS.POSTED];
+const APPROVAL_DECIDED_STATUSES = [APPROVAL_STATUS.APPROVED, APPROVAL_STATUS.REJECTED];
+const APPROVAL_DECIDED_PLAN_STATUSES = [PLAN_STATUS.IN_PROGRESS, PLAN_STATUS.RECONCILED, PLAN_STATUS.CLOSED];
+const APPROVAL_RISKS = ["High Impact", "Threshold Exceeded", "Recount Pending"];
+const APPROVAL_HISTORY_ACTIONS = Object.freeze({ Approve: "APPROVED", Hold: "ON_HOLD", Reject: "REJECTED" });
+const SUBMITTED_HISTORY_ACTION = "SUBMITTED_FOR_APPROVAL";
+
+const APPROVAL_BLOCKS = Object.freeze({
+  PLAN_STATUS: "plan_status",
+  NO_PERMISSION: "no_permission",
+  COUNTER: "counter",
+});
+
+const APPROVAL_BLOCK_MESSAGES = Object.freeze({
+  [APPROVAL_BLOCKS.PLAN_STATUS]: "The plan is not Pending Approval.",
+  [APPROVAL_BLOCKS.NO_PERMISSION]: "You do not have the approve permission.",
+  [APPROVAL_BLOCKS.COUNTER]: "You counted in this plan, so another approver must decide.",
+});
+
+const approvalBlock = ({ planStatus, canApprove, isCounter }) => {
+  if (!isAllowedAction("approve", planStatus)) return APPROVAL_BLOCKS.PLAN_STATUS;
+  if (!canApprove) return APPROVAL_BLOCKS.NO_PERMISSION;
+  if (isCounter) return APPROVAL_BLOCKS.COUNTER;
+  return null;
+};
+
+const parseApprovalFilters = (query = {}) => {
+  if (!isBlank(query.warehouse_id) && !isUuid(query.warehouse_id)) {
+    throw new AppError(400, "Warehouse is not valid.");
+  }
+  return {
+    search: isBlank(query.search) ? null : String(query.search).trim().slice(0, 100),
+    warehouseId: isBlank(query.warehouse_id) ? null : query.warehouse_id,
+    approvalStatus: parseChoice(query.approval_status, APPROVAL_LIST_STATUSES, "Approval status"),
+    risk: parseChoice(query.risk, APPROVAL_RISKS, "Risk"),
+  };
+};
+
+const summarizeApprovals = (row = {}) => ({
+  total: Number(row.total) || 0,
+  eligible_now: Number(row.eligible_now) || 0,
+  high_impact: Number(row.high_impact) || 0,
+  byStatus: Object.fromEntries(APPROVAL_LIST_STATUSES.map((status) => [status, Number((row.by_status || {})[status]) || 0])),
+});
+
+const POST_STATUS = Object.freeze({
+  READY: "Ready",
+  POSTED: "Posted",
+  FAILED: "Failed",
+  SKIPPED: "Skipped",
+  REVERSED: "Reversed",
+});
+const POST_STATUSES = Object.values(POST_STATUS);
+const ADJUSTMENT_BATCH_PREFIX = "ADJ";
+const ADJUSTMENT_BATCH_TYPE = Object.freeze({ POST: "POST", REVERSAL: "REVERSAL" });
+const ADJUSTING_ACTIONS = ["Accept", "Adjust"];
+const ACTIVE_WAREHOUSE_STATUS = "Active";
+const POSTING_HISTORY_ACTIONS = Object.freeze({ POST: "POSTED", REVERSE: "ADJUSTMENT_REVERSED" });
+
+const POST_FAILURES = Object.freeze({
+  WAREHOUSE_INACTIVE: "warehouse_inactive",
+  STOCK_LOW: "stock_low",
+});
+
+const POST_FAILURE_MESSAGES = Object.freeze({
+  [POST_FAILURES.WAREHOUSE_INACTIVE]: "The warehouse is not Active.",
+  [POST_FAILURES.STOCK_LOW]: "Current bin stock is lower than the approved decrease.",
+});
+
+const REVERSAL_BLOCKS = Object.freeze({
+  NOT_ADMIN: "not_admin",
+  BATCH_TYPE: "batch_type",
+  REVERSED: "reversed",
+});
+
+const REVERSAL_BLOCK_MESSAGES = Object.freeze({
+  [REVERSAL_BLOCKS.NOT_ADMIN]: "Only the Admin role can reverse a posted batch.",
+  [REVERSAL_BLOCKS.BATCH_TYPE]: "Only a posting batch can be reversed.",
+  [REVERSAL_BLOCKS.REVERSED]: "This batch has already been reversed.",
+});
+
+const isAdminRole = (role) => role === ROLES.ADMIN;
+
+const reversalBlock = ({ role, batchType, reversed }) => {
+  if (!isAdminRole(role)) return REVERSAL_BLOCKS.NOT_ADMIN;
+  if (batchType !== ADJUSTMENT_BATCH_TYPE.POST) return REVERSAL_BLOCKS.BATCH_TYPE;
+  if (reversed) return REVERSAL_BLOCKS.REVERSED;
+  return null;
+};
+
+const adjustmentDirection = (delta) => {
+  const milli = toMilli(Number(delta) || 0);
+  if (milli > 0) return "IN";
+  if (milli < 0) return "OUT";
+  return null;
+};
+
+const postingTotals = (rows = []) => {
+  const totals = rows.reduce(
+    (acc, row) => ({
+      line_count: acc.line_count + 1,
+      qty_in: acc.qty_in + (row.direction === "IN" ? toMilli(row.qty) : 0),
+      qty_out: acc.qty_out + (row.direction === "OUT" ? toMilli(row.qty) : 0),
+      net_value: acc.net_value + Math.round(Number(row.line_value || 0) * 100),
+    }),
+    { line_count: 0, qty_in: 0, qty_out: 0, net_value: 0 }
+  );
+  return {
+    line_count: totals.line_count,
+    qty_in: totals.qty_in / QTY_SCALE,
+    qty_out: totals.qty_out / QTY_SCALE,
+    net_value: totals.net_value / 100,
+  };
+};
+
+const parsePostingFilters = (query = {}) => {
+  const ids = {};
+  [["warehouse_id", "Warehouse"], ["plan_id", "Plan"]].forEach(([key, label]) => {
+    if (!isBlank(query[key]) && !isUuid(query[key])) {
+      throw new AppError(400, `${label} is not valid.`);
+    }
+    ids[key] = isBlank(query[key]) ? null : query[key];
+  });
+  return {
+    search: isBlank(query.search) ? null : String(query.search).trim().slice(0, 100),
+    warehouseId: ids.warehouse_id,
+    planId: ids.plan_id,
+    postStatus: parseChoice(query.post_status, POST_STATUSES, "Post status"),
+    onlyAdjust: parseFlag(query.only_adjust, "Only Adjust Stock"),
+  };
+};
+
+const summarizePosting = (row = {}) => ({
+  total: Number(row.total) || 0,
+  byStatus: Object.fromEntries(POST_STATUSES.map((status) => [status, Number((row.by_status || {})[status]) || 0])),
+  net_qty_to_post: round(Number(row.net_qty_to_post) || 0, 3),
+  net_value_to_post: round(Number(row.net_value_to_post) || 0, 2),
+  plans_ready: Number(row.plans_ready) || 0,
+});
 
 const isReasonRequired = ({ systemQty, countedQty, action }) =>
   action === "Adjust" ||
@@ -335,9 +703,6 @@ const planPrefix = (countType) => (countType === "Physical" ? "PA" : "CC");
 const formatPlanNumber = (prefix, year, seq) =>
   `${prefix}-${year}-${String(seq).padStart(4, "0")}`;
 
-const approvalDocumentType = (countType) =>
-  countType === "Physical" ? "PHYSICAL_AUDIT" : "CYCLE_COUNT";
-
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -402,7 +767,13 @@ module.exports = {
   APPROVAL_STATUS,
   LINE_STATUS,
   ASSIGNMENT_STATUS,
+  OPEN_TASK_STATUSES,
+  TASK_CLOSED_STATUS,
+  TASK_CLOSED_PLAN_STATUSES,
+  TASK_DISPLAY_STATUSES,
+  TASK_NUMBER_PREFIX,
   COUNT_TYPES,
+  COUNT_TYPE_LABELS,
   COUNT_MODES,
   FREQUENCIES,
   SCOPE_TYPES,
@@ -428,11 +799,66 @@ module.exports = {
   assertTransition,
   isAllowedAction,
   canSeeSystemQty,
+  taskDisplayStatus,
+  taskProgress,
+  taskActions,
+  scopeSummary,
+  summarizeTasks,
+  parseOptionalText,
+  parseTaskFilters,
   actionsFor,
   computeVariance,
   isToleranceBreach,
   isHighValueMismatch,
   isRecountRequired,
+  RECOUNT_QUEUE_STATUSES,
+  RECOUNT_SEVERITIES,
+  RECOUNT_HIGH_FACTOR,
+  RECOUNT_CLOSED_PLAN_STATUSES,
+  recountQueueStatus,
+  recountSeverity,
+  parseRecountQueueFilters,
+  summarizeRecountQueue,
+  RECON_STATUS_BY_ACTION,
+  RECON_PENDING,
+  RECON_STATUSES,
+  LINE_RECOUNT_NONE,
+  LINE_RECOUNT_STATUSES,
+  RECONCILIATION_PLAN_STATUSES,
+  parseVarianceFilters,
+  summarizeVariance,
+  DECISION_BLOCKS,
+  planDecisionBlock,
+  decisionBlock,
+  APPROVAL_LIST_STATUSES,
+  APPROVAL_LIST_PLAN_STATUSES,
+  APPROVAL_DECIDED_STATUSES,
+  APPROVAL_DECIDED_PLAN_STATUSES,
+  APPROVAL_RISKS,
+  APPROVAL_HISTORY_ACTIONS,
+  SUBMITTED_HISTORY_ACTION,
+  APPROVAL_BLOCKS,
+  APPROVAL_BLOCK_MESSAGES,
+  approvalBlock,
+  parseApprovalFilters,
+  summarizeApprovals,
+  POST_STATUS,
+  POST_STATUSES,
+  ADJUSTMENT_BATCH_PREFIX,
+  ADJUSTMENT_BATCH_TYPE,
+  ADJUSTING_ACTIONS,
+  ACTIVE_WAREHOUSE_STATUS,
+  POSTING_HISTORY_ACTIONS,
+  POST_FAILURES,
+  POST_FAILURE_MESSAGES,
+  REVERSAL_BLOCKS,
+  REVERSAL_BLOCK_MESSAGES,
+  isAdminRole,
+  reversalBlock,
+  adjustmentDirection,
+  postingTotals,
+  parsePostingFilters,
+  summarizePosting,
   isReasonRequired,
   resolveFinalQty,
   accuracyPercent,
@@ -445,7 +871,6 @@ module.exports = {
   splitTargets,
   planPrefix,
   formatPlanNumber,
-  approvalDocumentType,
   isUuid,
   isBlank,
   isValidDate,
