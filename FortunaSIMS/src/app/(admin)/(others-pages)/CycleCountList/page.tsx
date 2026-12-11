@@ -488,6 +488,21 @@ export default function CycleCountListPage() {
                                 Assign
                               </Link>
                             )}
+                            {plan.counters > 0 && (me?.permissions.count || me?.permissions.manage) && (
+                              <Link href={`/countexecution?search=${encodeURIComponent(plan.count_number)}`} className={cx(linkBtn, "text-amber-700 dark:text-amber-300")}>
+                                Tasks
+                              </Link>
+                            )}
+                            {plan.actions.approve && (
+                              <Link href={`/CCPApprovals?search=${encodeURIComponent(plan.count_number)}`} className={cx(linkBtn, "text-purple-700 dark:text-purple-300")}>
+                                Approve
+                              </Link>
+                            )}
+                            {plan.actions.post && (
+                              <Link href={`/StockAdjustmentPosting?plan=${plan.cycle_count_id}`} className={cx(linkBtn, "text-emerald-700 dark:text-emerald-300")}>
+                                Post
+                              </Link>
+                            )}
                             {plan.actions.delete && (
                               <button type="button" className={cx(linkBtn, "text-red-600 dark:text-red-400")} onClick={() => openAction("delete", plan)}>
                                 Delete

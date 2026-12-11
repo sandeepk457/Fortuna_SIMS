@@ -127,7 +127,7 @@ const navItems: NavItem[] = [
               { name: "CCP Assignment", path: "/CCPAssignment" },
               { name: "Count Execution", path: "/countexecution" },
               { name: "Recount Queue", path: "/RecountQueue" },
-              { name: "Reconciliation & Variance", path: "/Reconciliation&Variance" },
+              { name: "Reconciliation & Variance", path: "/ReconciliationVariance" },
               { name: "CCP Approvals", path: "/CCPApprovals" },
               { name: "Stock Adjustment Posting", path: "/StockAdjustmentPosting" },
             ],

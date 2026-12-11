@@ -25,7 +25,6 @@ const {
   isReleaseWithoutStockRefused,
   countTypesMatching,
   planPrefix,
-  formatPlanNumber,
   isUuid,
   isBlank,
   isValidDate,
@@ -49,6 +48,9 @@ const {
   LOCATION_SCOPE_FILTER,
   ITEM_SCOPE_FILTER,
   UNIT_COST_JOIN,
+  OPEN_TASK_SQL,
+  RECOUNT_DUE_SQL,
+  nextDocumentNumber,
   likePattern,
 } = require("../utils/cycleCountDb");
 const { isBinLockActive, getLockedBins, countPlanLockedBins } = require("../utils/cycleCountBinLock");
@@ -490,17 +492,7 @@ const insertScope = async (client, planId, countType, scope) => {
   );
 };
 
-const nextPlanNumber = async (client, countType) => {
-  const prefix = planPrefix(countType);
-  const { rows } = await client.query(
-    `INSERT INTO cycle_count_number_counters (prefix, year, last_seq)
-     VALUES ($1, EXTRACT(YEAR FROM CURRENT_DATE)::smallint, 1)
-     ON CONFLICT (prefix, year) DO UPDATE SET last_seq = cycle_count_number_counters.last_seq + 1
-     RETURNING year, last_seq`,
-    [prefix]
-  );
-  return formatPlanNumber(prefix, rows[0].year, rows[0].last_seq);
-};
+const nextPlanNumber = (client, countType) => nextDocumentNumber(client, planPrefix(countType));
 
 // ======================================================
 // PLANS: CREATE / UPDATE / DELETE
@@ -751,7 +743,7 @@ exports.closePlan = async (req, res) => {
       await client.query(
         `UPDATE cycle_count_task_assignments
          SET assignment_status = 'Cancelled', updated_at = CURRENT_TIMESTAMP
-         WHERE cycle_count_id = $1 AND assignment_status IN ('Assigned', 'In Progress')`,
+         WHERE cycle_count_id = $1 AND assignment_status IN (${OPEN_TASK_SQL})`,
         [current.cycle_count_id]
       );
 
@@ -802,7 +794,7 @@ const planListStats = (assignableParam) => `
   ) stats ON true
   LEFT JOIN LATERAL (
     SELECT COUNT(*) FILTER (WHERE t.recount_round = 0)::int AS counters,
-           COUNT(*) FILTER (WHERE t.assignment_status IN ('Assigned', 'In Progress'))::int AS open_tasks,
+           COUNT(*) FILTER (WHERE t.assignment_status IN (${OPEN_TASK_SQL}))::int AS open_tasks,
            COALESCE(
              array_agg(tu.name ORDER BY tu.name) FILTER (WHERE t.recount_round = 0 AND tu.name IS NOT NULL),
              '{}'
@@ -1115,7 +1107,7 @@ exports.getPlanById = async (req, res) => {
       pool.query(
         `SELECT COUNT(*) FILTER (WHERE recount_round = 0)::int AS counters,
                 COUNT(*) FILTER (WHERE recount_round > 0)::int AS recount_tasks,
-                COUNT(*) FILTER (WHERE assignment_status IN ('Assigned', 'In Progress'))::int AS open_tasks,
+                COUNT(*) FILTER (WHERE assignment_status IN (${OPEN_TASK_SQL}))::int AS open_tasks,
                 COUNT(*) FILTER (WHERE assignment_status = 'Submitted')::int AS submitted_tasks
          FROM cycle_count_task_assignments
          WHERE cycle_count_id = $1 AND assignment_status <> 'Cancelled'`,
@@ -1202,9 +1194,7 @@ exports.getPlanLines = async (req, res) => {
               cb.name AS counted_by_name, d.assignment_id, au.name AS assigned_to_name, d.is_found_item,
               d.variance_reason, d.reconciliation_action, d.final_qty::float8 AS final_qty,
               d.reconciliation_remarks, d.remarks, d.posted_transaction_id,
-              (d.variance_percent IS NOT NULL AND ABS(d.variance_percent) > h.tolerance_percent
-                AND d.count_status IN ('Counted', 'Recounted')
-                AND h.recount_enabled AND d.recount_round < h.max_recount_rounds) AS recount_due,
+              ${RECOUNT_DUE_SQL} AS recount_due,
               COALESCE(rc.recounts, '[]'::json) AS recounts,
               COUNT(*) OVER ()::int AS total_count
        FROM cycle_count_dtl d

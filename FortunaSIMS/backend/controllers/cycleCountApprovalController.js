@@ -1,15 +1,31 @@
 const {
   PLAN_STATUS,
-  LINE_STATUS,
-  APPROVAL_STATUS,
   RECONCILIATION_ACTIONS,
   APPROVAL_DECISIONS,
-  ROLES,
+  COUNTING_STATUSES,
+  COUNT_TYPE_LABELS,
+  APPROVAL_LIST_STATUSES,
+  APPROVAL_LIST_PLAN_STATUSES,
+  APPROVAL_DECIDED_STATUSES,
+  APPROVAL_DECIDED_PLAN_STATUSES,
+  APPROVAL_RISKS,
+  APPROVAL_HISTORY_ACTIONS,
+  SUBMITTED_HISTORY_ACTION,
+  APPROVAL_BLOCK_MESSAGES,
+  approvalBlock,
+  parseApprovalFilters,
+  summarizeApprovals,
+  rolesWith,
+  scopeSummary,
+  parsePaging,
+  pagination,
   AppError,
   assertTransition,
+  canSeeSystemQty,
+  decisionBlock,
+  DECISION_BLOCKS,
   isReasonRequired,
   resolveFinalQty,
-  approvalDocumentType,
   isUuid,
   isBlank,
   parseQty,
@@ -20,13 +36,23 @@ const {
   pool,
   sendError,
   withTransaction,
+  requireUuidParam,
   lockPlan,
-  getPlan,
   insertHistory,
   isPlanCounter,
+  OPEN_TASK_SQL,
+  RECOUNT_DUE_SQL,
+  likePattern,
 } = require("../utils/cycleCountDb");
+const { varianceLinesForPlan } = require("./cycleCountReconciliationController");
 
 const MAX_BATCH_LINES = 500;
+
+const DECISION_BLOCK_MESSAGES = Object.freeze({
+  [DECISION_BLOCKS.NOT_COUNTED]: "only counted lines can be reconciled",
+  [DECISION_BLOCKS.OPEN_TASK]: "the line is still in an open count task",
+  [DECISION_BLOCKS.RECOUNT_DUE]: "a mandatory recount is due; send it for recount first",
+});
 
 // ======================================================
 // RECONCILIATION
@@ -72,6 +98,10 @@ exports.saveReconciliation = async (req, res) => {
     const result = await withTransaction(async (client) => {
       const plan = await lockPlan(client, req.params.id);
       assertTransition("saveReconciliation", plan.count_status);
+      const isCounter = await isPlanCounter(client, plan.cycle_count_id, req.user.id);
+      if (!canSeeSystemQty(plan, { permissions: req.permissions, isCounter })) {
+        throw new AppError(403, "System quantities of this blind plan are hidden from you while counting is open, so you cannot reconcile it.");
+      }
 
       const reasonCodes = [...new Set(decisions.map((row) => row.reason).filter(Boolean))];
       if (reasonCodes.length) {
@@ -85,10 +115,13 @@ exports.saveReconciliation = async (req, res) => {
       }
 
       const { rows: lines } = await client.query(
-        `SELECT cycle_count_dtl_id, system_qty, counted_qty, count_status
-         FROM cycle_count_dtl
-         WHERE cycle_count_dtl_id = ANY($1::uuid[]) AND cycle_count_id = $2
-         FOR UPDATE`,
+        `SELECT d.cycle_count_dtl_id, d.system_qty, d.counted_qty, d.count_status, ${RECOUNT_DUE_SQL} AS recount_due,
+                EXISTS (SELECT 1 FROM cycle_count_task_assignments t
+                        WHERE t.assignment_id = d.assignment_id AND t.assignment_status IN (${OPEN_TASK_SQL})) AS in_open_task
+         FROM cycle_count_dtl d
+         JOIN cycle_count_hdr h ON h.cycle_count_id = d.cycle_count_id
+         WHERE d.cycle_count_dtl_id = ANY($1::uuid[]) AND d.cycle_count_id = $2
+         FOR UPDATE OF d`,
         [decisions.map((row) => row.lineId), plan.cycle_count_id]
       );
       if (lines.length !== decisions.length) {
@@ -98,8 +131,16 @@ exports.saveReconciliation = async (req, res) => {
 
       const updates = decisions.map((decision) => {
         const line = byId.get(decision.lineId);
-        if (![LINE_STATUS.COUNTED, LINE_STATUS.RECOUNTED].includes(line.count_status)) {
-          throw new AppError(409, `Line ${decision.index}: only counted lines can be reconciled.`);
+        const block = decisionBlock({
+          canReconcile: true,
+          planStatus: plan.count_status,
+          showQty: true,
+          countStatus: line.count_status,
+          inOpenTask: line.in_open_task,
+          recountDue: line.recount_due,
+        });
+        if (block) {
+          throw new AppError(409, `Line ${decision.index}: ${DECISION_BLOCK_MESSAGES[block]}.`);
         }
         if (!decision.reason && isReasonRequired({ systemQty: line.system_qty, countedQty: line.counted_qty, action: decision.action })) {
           throw new AppError(400, `Line ${decision.index}: a variance reason is required.`);
@@ -160,11 +201,9 @@ exports.reconcilePlan = async (req, res) => {
       const { rows } = await client.query(
         `SELECT
            (SELECT COUNT(*)::int FROM cycle_count_task_assignments
-            WHERE cycle_count_id = $1 AND assignment_status IN ('Assigned', 'In Progress')) AS open_tasks,
+            WHERE cycle_count_id = $1 AND assignment_status IN (${OPEN_TASK_SQL})) AS open_tasks,
            COUNT(*) FILTER (WHERE d.count_status IN ('Pending', 'Recount'))::int AS uncounted,
-           COUNT(*) FILTER (WHERE d.variance_percent IS NOT NULL AND ABS(d.variance_percent) > h.tolerance_percent
-                            AND d.count_status IN ('Counted', 'Recounted')
-                            AND h.recount_enabled AND d.recount_round < h.max_recount_rounds)::int AS recount_due,
+           COUNT(*) FILTER (WHERE ${RECOUNT_DUE_SQL})::int AS recount_due,
            COUNT(*) FILTER (WHERE d.variance_qty <> 0 AND d.reconciliation_action IS NULL)::int AS undecided
          FROM cycle_count_hdr h
          LEFT JOIN cycle_count_dtl d ON d.cycle_count_id = h.cycle_count_id
@@ -260,7 +299,7 @@ exports.submitForApproval = async (req, res) => {
       );
       await insertHistory(client, {
         plan: rows[0],
-        action: "SUBMITTED_FOR_APPROVAL",
+        action: SUBMITTED_HISTORY_ACTION,
         previousStatus: current.count_status,
         newStatus: nextStatus,
         remarks,
@@ -297,17 +336,6 @@ exports.decideApproval = async (req, res) => {
       const current = await lockPlan(client, req.params.id);
       const nextStatus = assertTransition(DECISION_ACTIONS[decision], current.count_status);
 
-      const { rows: config } = await client.query(
-        `SELECT approver_role FROM approval_workflow_config
-         WHERE document_type = $1 AND level = 1 AND is_active
-         ORDER BY created_at
-         LIMIT 1`,
-        [approvalDocumentType(current.count_type)]
-      );
-      const approverRole = config.length ? config[0].approver_role : null;
-      if (req.user.role !== ROLES.ADMIN && req.user.role !== approverRole) {
-        throw new AppError(403, `Only ${approverRole || "an administrator"} can decide on this plan.`);
-      }
       if (await isPlanCounter(client, current.cycle_count_id, req.user.id)) {
         throw new AppError(403, "You counted in this plan, so another approver must decide.");
       }
@@ -334,7 +362,7 @@ exports.decideApproval = async (req, res) => {
 
       await insertHistory(client, {
         plan: rows[0],
-        action: decision === "Approve" ? "APPROVED" : decision === "Hold" ? "ON_HOLD" : "REJECTED",
+        action: APPROVAL_HISTORY_ACTIONS[decision],
         previousStatus: current.count_status,
         newStatus: nextStatus,
         remarks,
@@ -354,174 +382,256 @@ exports.decideApproval = async (req, res) => {
   }
 };
 
-// ======================================================
-// STOCK ADJUSTMENT POSTING
-// ======================================================
+const MAX_DETAIL_LINES = 500;
 
-exports.getAdjustments = async (req, res) => {
-  try {
-    const plan = await getPlan(pool, req.params.id);
+const APPROVAL_TIMELINE_ACTIONS = [SUBMITTED_HISTORY_ACTION, ...Object.values(APPROVAL_HISTORY_ACTIONS)];
 
-    if (plan.posted_at) {
-      const { rows } = await pool.query(
-        `SELECT t.inventory_transaction_id, b.bin_code, i.item_code, i.item_name, t.batch_number, t.uom,
-                t.adjustment_direction, t.transaction_qty::float8 AS adjustment_qty,
-                t.before_qty::float8 AS before_qty, t.after_qty::float8 AS after_qty,
-                t.transaction_date, u.name AS posted_by_name
-         FROM inventory_transactions t
-         LEFT JOIN warehouse_bins b ON b.bin_id = t.bin_id
-         JOIN items i ON i.id = t.item_id
-         LEFT JOIN user_master u ON u.id = t.performed_by
-         WHERE t.reference_id = $1 AND t.transaction_type = 'COUNT_ADJUSTMENT'
-         ORDER BY b.bin_code, i.item_name`,
-        [plan.cycle_count_id]
-      );
-      return res.json({ success: true, data: { mode: "posted", lines: rows } });
-    }
+const APPROVAL_PLANS_SQL = `
+  WITH ap AS (
+    SELECT h.cycle_count_id, h.count_number, h.count_type, h.count_mode, h.count_status, h.approval_status,
+           h.plan_date::text AS plan_date, h.warehouse_id, w.warehouse_code, w.warehouse_name,
+           h.tolerance_percent::float8 AS tolerance_percent, h.high_value_threshold::float8 AS high_value_threshold,
+           h.recount_enabled, h.max_recount_rounds, h.adjustment_allowed, h.approval_remarks,
+           h.reconciled_at, ru.name AS reconciled_by_name, h.submitted_at, sb.action_by_name AS submitted_by_name,
+           h.approved_at, au.name AS approved_by_name, h.posted_at, h.created_at,
+           ld.action AS last_decision, ld.action_by_name AS last_decision_by_name, ld.action_at AS last_decision_at,
+           ld.remarks AS last_decision_remarks,
+           sc.scope_kind, sc.scope_count, sc.scope_from, sc.scope_to,
+           s.line_count, s.sku_count, s.counted_lines, s.variance_lines, s.pending_recon_lines, s.recount_required_lines,
+           s.recount_pending_lines, s.high_impact_lines, s.threshold_lines, s.net_variance_qty, s.net_variance_value,
+           s.abs_variance_value, s.adjustment_lines, s.net_adjustment_qty, s.net_adjustment_value,
+           cnt.is_counter,
+           (h.count_mode = 'Blind' AND h.count_status = ANY($2::text[]) AND (NOT $3::boolean OR cnt.is_counter)) AS qty_hidden
+    FROM cycle_count_hdr h
+    JOIN warehouses w ON w.warehouse_id = h.warehouse_id
+    LEFT JOIN user_master ru ON ru.id = h.reconciled_by
+    LEFT JOIN user_master au ON au.id = h.approved_by
+    CROSS JOIN LATERAL (
+      SELECT (EXISTS (SELECT 1 FROM cycle_count_task_assignments ct
+                      WHERE ct.cycle_count_id = h.cycle_count_id AND ct.assigned_user_id = $1 AND ct.assignment_status <> 'Cancelled')
+              OR EXISTS (SELECT 1 FROM cycle_count_dtl cd WHERE cd.cycle_count_id = h.cycle_count_id AND cd.counted_by = $1)) AS is_counter
+    ) cnt
+    LEFT JOIN LATERAL (
+      SELECT x.action, x.action_by_name, x.action_at, x.remarks FROM cycle_count_history x
+      WHERE x.cycle_count_id = h.cycle_count_id AND x.action = ANY($4::text[])
+      ORDER BY x.action_at DESC, x.history_id DESC
+      LIMIT 1
+    ) ld ON true
+    LEFT JOIN LATERAL (
+      SELECT x.action_by_name FROM cycle_count_history x
+      WHERE x.cycle_count_id = h.cycle_count_id AND x.action = $5
+      ORDER BY x.action_at DESC, x.history_id DESC
+      LIMIT 1
+    ) sb ON true
+    LEFT JOIN LATERAL (
+      SELECT CASE WHEN COUNT(DISTINCT s.scope_type) > 1 THEN 'MIXED' ELSE MIN(s.scope_type) END AS scope_kind,
+             COUNT(*)::int AS scope_count, MIN(sl.label) AS scope_from, MAX(sl.label) AS scope_to
+      FROM cycle_count_scope s
+      LEFT JOIN warehouse_zones z ON z.zone_id = s.zone_id
+      LEFT JOIN warehouse_racks r ON r.rack_id = s.rack_id
+      LEFT JOIN warehouse_bins b ON b.bin_id = s.bin_id
+      LEFT JOIN items i ON i.id = s.item_id
+      CROSS JOIN LATERAL (SELECT COALESCE(b.bin_code, r.rack_name, z.zone_name, i.item_code, s.category) AS label) sl
+      WHERE s.cycle_count_id = h.cycle_count_id
+    ) sc ON true
+    CROSS JOIN LATERAL (
+      SELECT COUNT(*)::int AS line_count,
+             COUNT(DISTINCT d.item_id)::int AS sku_count,
+             COUNT(*) FILTER (WHERE d.counted_qty IS NOT NULL)::int AS counted_lines,
+             COUNT(*) FILTER (WHERE d.variance_qty <> 0)::int AS variance_lines,
+             COUNT(*) FILTER (WHERE d.counted_qty IS NOT NULL AND d.reconciliation_action IS NULL)::int AS pending_recon_lines,
+             COUNT(*) FILTER (WHERE d.recount_required AND h.recount_enabled)::int AS recount_required_lines,
+             COUNT(*) FILTER (WHERE (d.recount_round > 0 AND t.assignment_status IN (${OPEN_TASK_SQL}))
+                                 OR (h.count_status = $6 AND ${RECOUNT_DUE_SQL}))::int AS recount_pending_lines,
+             COUNT(*) FILTER (WHERE d.variance_qty <> 0 AND h.high_value_threshold > 0
+                                AND ABS(d.variance_value) >= h.high_value_threshold)::int AS high_impact_lines,
+             COUNT(*) FILTER (WHERE d.variance_percent IS NOT NULL AND ABS(d.variance_percent) > h.tolerance_percent)::int AS threshold_lines,
+             COALESCE(SUM(d.variance_qty), 0)::float8 AS net_variance_qty,
+             COALESCE(SUM(d.variance_value), 0)::float8 AS net_variance_value,
+             COALESCE(SUM(ABS(d.variance_value)), 0)::float8 AS abs_variance_value,
+             COUNT(*) FILTER (WHERE a.adjusts)::int AS adjustment_lines,
+             COALESCE(SUM(d.final_qty - d.system_qty) FILTER (WHERE a.adjusts), 0)::float8 AS net_adjustment_qty,
+             COALESCE(SUM(ROUND((d.final_qty - d.system_qty) * d.unit_cost, 2)) FILTER (WHERE a.adjusts), 0)::float8 AS net_adjustment_value
+      FROM cycle_count_dtl d
+      LEFT JOIN cycle_count_task_assignments t ON t.assignment_id = d.assignment_id
+      CROSS JOIN LATERAL (
+        SELECT (d.reconciliation_action IN ('Accept', 'Adjust') AND d.final_qty IS NOT NULL AND d.final_qty <> d.system_qty) AS adjusts
+      ) a
+      WHERE d.cycle_count_id = h.cycle_count_id
+    ) s
+    WHERE h.count_status = ANY($7::text[])
+       OR (h.approval_status = ANY($8::text[]) AND h.count_status = ANY($9::text[]))
+  )`;
 
-    if (![PLAN_STATUS.RECONCILED, PLAN_STATUS.PENDING_APPROVAL, PLAN_STATUS.APPROVED].includes(plan.count_status)) {
-      return res.json({ success: true, data: { mode: "none", lines: [] } });
-    }
+const approvalValues = (req) => [
+  req.user.id,
+  COUNTING_STATUSES,
+  Boolean(req.permissions.manage || req.permissions.reconcile || req.permissions.approve),
+  Object.values(APPROVAL_HISTORY_ACTIONS),
+  SUBMITTED_HISTORY_ACTION,
+  PLAN_STATUS.IN_PROGRESS,
+  APPROVAL_LIST_PLAN_STATUSES,
+  APPROVAL_DECIDED_STATUSES,
+  APPROVAL_DECIDED_PLAN_STATUSES,
+];
 
-    const { rows } = await pool.query(
-      `SELECT d.cycle_count_dtl_id, b.bin_code, i.item_code, i.item_name, d.batch_number, d.uom,
-              d.reconciliation_action, d.variance_reason, d.system_qty::float8 AS system_qty,
-              d.final_qty::float8 AS final_qty, (d.final_qty - d.system_qty)::float8 AS delta,
-              CASE WHEN d.final_qty > d.system_qty THEN 'IN' ELSE 'OUT' END AS adjustment_direction,
-              ABS(d.final_qty - d.system_qty)::float8 AS adjustment_qty,
-              ROUND((d.final_qty - d.system_qty) * d.unit_cost, 2)::float8 AS adjustment_value,
-              st.qty::float8 AS current_qty,
-              (COALESCE(st.qty, 0) <> d.system_qty) AS stock_changed
-       FROM cycle_count_dtl d
-       JOIN warehouse_bins b ON b.bin_id = d.bin_id
-       JOIN items i ON i.id = d.item_id
-       LEFT JOIN inventory_bin_stock st
-         ON st.warehouse_id = d.warehouse_id AND st.bin_id = d.bin_id AND st.item_id = d.item_id
-        AND st.batch IS NOT DISTINCT FROM d.batch_number
-       WHERE d.cycle_count_id = $1
-         AND d.reconciliation_action IN ('Accept', 'Adjust')
-         AND d.final_qty IS NOT NULL AND d.final_qty <> d.system_qty
-       ORDER BY b.bin_code, i.item_name`,
-      [plan.cycle_count_id]
+const RISK_CONDITIONS = Object.freeze({
+  "High Impact": "NOT a.qty_hidden AND a.high_impact_lines > 0",
+  "Threshold Exceeded": "NOT a.qty_hidden AND a.threshold_lines > 0",
+  "Recount Pending": "NOT a.qty_hidden AND a.recount_pending_lines > 0",
+});
+
+const buildApprovalFilter = (filters, values) => {
+  const conditions = [];
+  const add = (sql, value) => {
+    values.push(value);
+    conditions.push(sql.replace(/\?/g, `$${values.length}`));
+  };
+  if (filters.warehouseId) add("a.warehouse_id = ?", filters.warehouseId);
+  if (filters.approvalStatus) add("a.approval_status = ?", filters.approvalStatus);
+  if (filters.search) {
+    add(
+      `(a.count_number ILIKE ? OR a.warehouse_code ILIKE ? OR a.warehouse_name ILIKE ?
+        OR a.scope_from ILIKE ? OR a.scope_to ILIKE ? OR a.approval_remarks ILIKE ?)`,
+      likePattern(filters.search)
     );
-    return res.json({ success: true, data: { mode: "preview", lines: rows } });
+  }
+  if (filters.risk) conditions.push(RISK_CONDITIONS[filters.risk]);
+  return conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+};
+
+const APPROVAL_HIDDEN_KEYS = [
+  "variance_lines",
+  "recount_pending_lines",
+  "high_impact_lines",
+  "threshold_lines",
+  "net_variance_qty",
+  "net_variance_value",
+  "abs_variance_value",
+  "adjustment_lines",
+  "net_adjustment_qty",
+  "net_adjustment_value",
+];
+
+const mapApprovalPlan = ({ total_count, scope_from, scope_to, qty_hidden, ...plan }, permissions) => {
+  const block = approvalBlock({
+    planStatus: plan.count_status,
+    canApprove: Boolean(permissions.approve),
+    isCounter: plan.is_counter,
+  });
+  const shown = qty_hidden ? { ...plan, ...Object.fromEntries(APPROVAL_HIDDEN_KEYS.map((key) => [key, null])) } : plan;
+  return {
+    ...shown,
+    plan_type: COUNT_TYPE_LABELS[plan.count_type] || plan.count_type,
+    scope_summary: scopeSummary(scope_from, scope_to),
+    show_system_qty: !qty_hidden,
+    can_decide: !block,
+    decision_block: block,
+    decision_reason: block ? APPROVAL_BLOCK_MESSAGES[block] : null,
+  };
+};
+
+exports.getApprovalPlans = async (req, res) => {
+  try {
+    const filters = parseApprovalFilters(req.query);
+    const { page, limit, offset } = parsePaging(req.query, 10, 100);
+    const values = approvalValues(req);
+    const where = buildApprovalFilter(filters, values);
+
+    const [list, stats] = await Promise.all([
+      pool.query(
+        `${APPROVAL_PLANS_SQL}
+         SELECT a.*, COUNT(*) OVER ()::int AS total_count
+         FROM ap a
+         ${where}
+         ORDER BY (a.count_status = $${values.length + 1}) DESC, a.submitted_at DESC NULLS LAST, a.count_number DESC
+         LIMIT $${values.length + 2} OFFSET $${values.length + 3}`,
+        [...values, PLAN_STATUS.PENDING_APPROVAL, limit, offset]
+      ),
+      pool.query(
+        `${APPROVAL_PLANS_SQL},
+         f AS (SELECT a.* FROM ap a ${where})
+         SELECT COUNT(*)::int AS total,
+                COUNT(*) FILTER (WHERE count_status = $${values.length + 1} AND $${values.length + 2}::boolean AND NOT is_counter)::int AS eligible_now,
+                COUNT(*) FILTER (WHERE NOT qty_hidden AND high_impact_lines > 0)::int AS high_impact,
+                (SELECT json_object_agg(g.approval_status, g.n)
+                 FROM (SELECT approval_status, COUNT(*) AS n FROM f GROUP BY 1) g) AS by_status
+         FROM f`,
+        [...values, PLAN_STATUS.PENDING_APPROVAL, Boolean(req.permissions.approve)]
+      ),
+    ]);
+
+    const total = list.rows.length ? list.rows[0].total_count : 0;
+    return res.json({
+      success: true,
+      data: list.rows.map((row) => mapApprovalPlan(row, req.permissions)),
+      summary: summarizeApprovals(stats.rows[0]),
+      pagination: pagination(page, limit, total),
+    });
   } catch (error) {
-    return sendError(res, error, "Failed to load the stock adjustments.");
+    return sendError(res, error, "Failed to load the approval list.");
   }
 };
 
-exports.postAdjustments = async (req, res) => {
+exports.getApprovalOptions = async (req, res) => {
   try {
-    const result = await withTransaction(async (client) => {
-      const plan = await lockPlan(client, req.params.id);
-      const nextStatus = assertTransition("post", plan.count_status);
-      if (!plan.adjustment_allowed || plan.approval_status !== APPROVAL_STATUS.APPROVED) {
-        throw new AppError(409, "Adjustments can be posted only after approval.");
-      }
-
-      let posted;
-      try {
-        posted = await client.query(
-          `WITH adj AS (
-             SELECT d.warehouse_id, d.bin_id, d.item_id, d.batch_number, d.expiry_date, d.uom,
-                    (d.final_qty - d.system_qty) AS delta, b.bin_code, i.item_code, i.item_name
-             FROM cycle_count_dtl d
-             JOIN warehouse_bins b ON b.bin_id = d.bin_id
-             JOIN items i ON i.id = d.item_id
-             WHERE d.cycle_count_id = $1
-               AND d.reconciliation_action IN ('Accept', 'Adjust')
-               AND d.final_qty IS NOT NULL AND d.final_qty <> d.system_qty
-           ),
-           upd AS (
-             UPDATE inventory_bin_stock s SET
-               qty = COALESCE(s.qty, 0) + a.delta,
-               bin_code = COALESCE(s.bin_code, a.bin_code),
-               sku = COALESCE(s.sku, a.item_code),
-               item_name = COALESCE(s.item_name, a.item_name),
-               uom = COALESCE(s.uom, a.uom),
-               expiry = COALESCE(s.expiry, a.expiry_date),
-               updated_at = CURRENT_TIMESTAMP
-             FROM adj a
-             WHERE s.warehouse_id = a.warehouse_id AND s.bin_id = a.bin_id AND s.item_id = a.item_id
-               AND s.batch IS NOT DISTINCT FROM a.batch_number
-             RETURNING s.warehouse_id, s.bin_id, s.item_id, s.batch, s.qty
-           ),
-           ins AS (
-             INSERT INTO inventory_bin_stock (warehouse_id, bin_id, item_id, batch, qty, bin_code, sku, item_name, uom, expiry, updated_at)
-             SELECT a.warehouse_id, a.bin_id, a.item_id, a.batch_number, a.delta, a.bin_code, a.item_code, a.item_name, a.uom,
-                    a.expiry_date, CURRENT_TIMESTAMP
-             FROM adj a
-             WHERE NOT EXISTS (
-               SELECT 1 FROM inventory_bin_stock s
-               WHERE s.warehouse_id = a.warehouse_id AND s.bin_id = a.bin_id AND s.item_id = a.item_id
-                 AND s.batch IS NOT DISTINCT FROM a.batch_number
-             )
-             RETURNING warehouse_id, bin_id, item_id, batch, qty
-           ),
-           stock AS (
-             SELECT * FROM upd
-             UNION ALL
-             SELECT * FROM ins
-           ),
-           tx AS (
-             INSERT INTO inventory_transactions
-               (transaction_type, reference_id, reference_number, warehouse_id, bin_id, item_id, batch_number,
-                transaction_qty, before_qty, after_qty, uom, transaction_date, performed_by, remarks, adjustment_direction)
-             SELECT 'COUNT_ADJUSTMENT', $1, $2, a.warehouse_id, a.bin_id, a.item_id, a.batch_number,
-                    ABS(a.delta), s.qty - a.delta, s.qty, a.uom, CURRENT_TIMESTAMP, $3, $4,
-                    CASE WHEN a.delta > 0 THEN 'IN' ELSE 'OUT' END
-             FROM adj a
-             JOIN stock s ON s.warehouse_id = a.warehouse_id AND s.bin_id = a.bin_id AND s.item_id = a.item_id
-                         AND s.batch IS NOT DISTINCT FROM a.batch_number
-             RETURNING inventory_transaction_id, bin_id, item_id, batch_number, transaction_qty, adjustment_direction
-           )
-           UPDATE cycle_count_dtl d SET posted_transaction_id = tx.inventory_transaction_id, updated_at = CURRENT_TIMESTAMP
-           FROM tx
-           WHERE d.cycle_count_id = $1 AND d.bin_id = tx.bin_id AND d.item_id = tx.item_id
-             AND d.batch_number IS NOT DISTINCT FROM tx.batch_number
-           RETURNING tx.transaction_qty::float8 AS qty, tx.adjustment_direction AS direction`,
-          [plan.cycle_count_id, plan.count_number, req.user.id, `Count adjustment ${plan.count_number}`]
-        );
-      } catch (error) {
-        if (error.code === "23514" && error.constraint === "chk_inventory_bin_stock_qty") {
-          throw new AppError(409, "Current stock in one or more bins is lower than the approved decrease. Recount those bins before posting.");
-        }
-        throw error;
-      }
-
-      const summary = posted.rows.reduce(
-        (acc, row) => ({
-          adjustments: acc.adjustments + 1,
-          qty_in: acc.qty_in + (row.direction === "IN" ? row.qty : 0),
-          qty_out: acc.qty_out + (row.direction === "OUT" ? row.qty : 0),
-        }),
-        { adjustments: 0, qty_in: 0, qty_out: 0 }
-      );
-
-      const { rows } = await client.query(
-        `UPDATE cycle_count_hdr SET
-           count_status = $2, posted_at = CURRENT_TIMESTAMP, posted_by = $3, updated_at = CURRENT_TIMESTAMP
-         WHERE cycle_count_id = $1
-         RETURNING *`,
-        [plan.cycle_count_id, nextStatus, req.user.id]
-      );
-      await insertHistory(client, {
-        plan: rows[0],
-        action: "POSTED",
-        previousStatus: plan.count_status,
-        newStatus: nextStatus,
-        details: summary,
-        user: req.user,
-      });
-      return { plan: rows[0], summary };
-    });
-
+    const values = approvalValues(req);
+    const { rows } = await pool.query(
+      `${APPROVAL_PLANS_SQL}
+       SELECT DISTINCT a.warehouse_id, a.warehouse_code, a.warehouse_name
+       FROM ap a
+       ORDER BY a.warehouse_name`,
+      values
+    );
     return res.json({
       success: true,
-      message: `${result.summary.adjustments} stock adjustment(s) posted for ${result.plan.count_number}.`,
-      data: result.summary,
+      data: {
+        warehouses: rows,
+        approval_statuses: APPROVAL_LIST_STATUSES,
+        risks: APPROVAL_RISKS,
+        decisions: APPROVAL_DECISIONS.map((decision) => ({ decision, remarks_required: decision !== "Approve" })),
+        approver_roles: rolesWith(req.permissionMap, "approve"),
+        can_approve: Boolean(req.permissions.approve),
+      },
     });
   } catch (error) {
-    return sendError(res, error, "Failed to post the stock adjustments.");
+    return sendError(res, error, "Failed to load the approval filters.");
+  }
+};
+
+exports.getApprovalPlan = async (req, res) => {
+  try {
+    const planId = requireUuidParam(req.params.id, "plan");
+    const values = approvalValues(req);
+    values.push(planId);
+    const { rows } = await pool.query(
+      `${APPROVAL_PLANS_SQL}
+       SELECT a.* FROM ap a WHERE a.cycle_count_id = $${values.length}`,
+      values
+    );
+    if (!rows.length) {
+      throw new AppError(404, "No approval record for this plan.");
+    }
+    const [variance, history] = await Promise.all([
+      varianceLinesForPlan(req, planId, MAX_DETAIL_LINES),
+      pool.query(
+        `SELECT history_id, action, previous_status, new_status, remarks, action_by_name, action_at
+         FROM cycle_count_history
+         WHERE cycle_count_id = $1 AND action = ANY($2::text[])
+         ORDER BY action_at DESC, history_id DESC`,
+        [planId, APPROVAL_TIMELINE_ACTIONS]
+      ),
+    ]);
+    return res.json({
+      success: true,
+      data: {
+        plan: mapApprovalPlan(rows[0], req.permissions),
+        lines: variance.lines,
+        lines_total: variance.total,
+        history: history.rows,
+      },
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to load the plan for approval.");
   }
 };

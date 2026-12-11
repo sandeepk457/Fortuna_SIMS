@@ -66,7 +66,7 @@ export default function NewCCPFormClient() {
 
   let content: ReactNode = <Loading />;
   if (mode === "view" && id) {
-    content = <PlanView key={id} planId={id} notice={searchParams.get("notice")} />;
+    content = <PlanView key={id} planId={id} notice={searchParams.get("notice")} canOpenTasks={Boolean(base.data && (base.data.me.permissions.count || base.data.me.permissions.manage))} />;
   } else if (base.error) {
     content = <ErrorBanner message={base.error} onRetry={base.reload} />;
   } else if (base.data) {

@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import Link from "next/link";
 import { UserPlus } from "lucide-react";
 import ConfirmDialog from "@/components/cycle-count/ConfirmDialog";
 import { ErrorBanner } from "@/components/cycle-count/PageState";
@@ -29,6 +30,7 @@ export type AssignmentChange = { from: CcAssignment; to: CcCounter | null; messa
 type Pending = { kind: "remove" | "reassign"; row: CcAssignment } | null;
 
 type Props = {
+  planNumber: string;
   rows: CcAssignment[];
   loading: boolean;
   error: string | null;
@@ -42,7 +44,7 @@ const HEADS = ["Counter", "Targets", "Lines", "Counted", "Status", "Due Date", "
 
 const targetLabel = (row: CcAssignment) => `${row.targets} ${row.assignment_type === "BIN" ? "bin(s)" : "item(s)"}`;
 
-export default function CurrentAssignments({ rows, loading, error, onRetry, editable, counters, onChanged }: Props) {
+export default function CurrentAssignments({ planNumber, rows, loading, error, onRetry, editable, counters, onChanged }: Props) {
   const [pending, setPending] = useState<Pending>(null);
   const [reassignTo, setReassignTo] = useState("");
   const [busy, setBusy] = useState(false);
@@ -119,7 +121,12 @@ export default function CurrentAssignments({ rows, loading, error, onRetry, edit
 
   return (
     <div className={subCardCls}>
-      <h4 className="text-sm font-semibold text-gray-800 dark:text-white">Current Assignments</h4>
+      <div className="flex flex-wrap items-center justify-between gap-x-3">
+        <h4 className="text-sm font-semibold text-gray-800 dark:text-white">Current Assignments</h4>
+        <Link href={`/countexecution?search=${encodeURIComponent(planNumber)}`} className={cx(linkBtn, "text-sm text-blue-light-600 dark:text-blue-light-300")}>
+          Open in Count Execution
+        </Link>
+      </div>
       <p className={helperCls}>Remove works until the task has counted lines. Reassign also needs Allow Reassign and a task that has not started.</p>
 
       {error && (
@@ -155,6 +162,7 @@ export default function CurrentAssignments({ rows, loading, error, onRetry, edit
                 <tr key={row.assignment_id} className={cx(trCls, loading && "opacity-60")}>
                   <td className="px-2.5 py-2">
                     <div className="whitespace-nowrap font-semibold">{row.assigned_to_name}</div>
+                    {row.task_number && <div className="whitespace-nowrap text-xs font-semibold text-blue-light-600 dark:text-blue-light-300">{row.task_number}</div>}
                     <div className="whitespace-nowrap text-xs text-gray-500 dark:text-gray-400">{[row.employee_id, row.phone].filter(Boolean).join(" • ") || "-"}</div>
                     {row.recount_round > 0 && <div className="text-xs text-amber-600 dark:text-amber-400">Recount round {row.recount_round}</div>}
                   </td>

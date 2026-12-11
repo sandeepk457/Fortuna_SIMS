@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
+  BookCheck,
   CalendarDays,
   Check,
   ClipboardCheck,
@@ -121,7 +122,7 @@ function Tile({ label, value, tone, icon }: { label: string; value: React.ReactN
 
 type Pending = "release" | "close" | "delete" | null;
 
-export default function PlanView({ planId, notice }: { planId: string; notice: string | null }) {
+export default function PlanView({ planId, notice, canOpenTasks }: { planId: string; notice: string | null; canOpenTasks: boolean }) {
   const router = useRouter();
   const { toast, showToast, clearToast } = useToast();
   const [historyPage, setHistoryPage] = useState(1);
@@ -243,6 +244,21 @@ export default function PlanView({ planId, notice }: { planId: string; notice: s
             {actions.assign && (
               <Link href={`/CCPAssignment?id=${data.cycle_count_id}`} className={btnBlue}>
                 <Users size={16} /> Assign counters
+              </Link>
+            )}
+            {stats.counters > 0 && canOpenTasks && (
+              <Link href={`/countexecution?search=${encodeURIComponent(data.count_number)}`} className={btnOutline}>
+                <ClipboardList size={16} /> Count tasks
+              </Link>
+            )}
+            {actions.approve && (
+              <Link href={`/CCPApprovals?search=${encodeURIComponent(data.count_number)}`} className={btnBlue}>
+                <ClipboardCheck size={16} /> Approval decision
+              </Link>
+            )}
+            {actions.post && (
+              <Link href={`/StockAdjustmentPosting?plan=${data.cycle_count_id}`} className={btnBlue}>
+                <BookCheck size={16} /> Post adjustments
               </Link>
             )}
             {actions.close && (

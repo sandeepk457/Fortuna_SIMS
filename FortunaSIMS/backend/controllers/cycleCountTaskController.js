@@ -2,6 +2,12 @@ const {
   PLAN_STATUS,
   LINE_STATUS,
   ASSIGNMENT_STATUS,
+  OPEN_TASK_STATUSES,
+  TASK_CLOSED_STATUS,
+  TASK_CLOSED_PLAN_STATUSES,
+  TASK_DISPLAY_STATUSES,
+  TASK_NUMBER_PREFIX,
+  COUNT_TYPE_LABELS,
   ASSIGNMENT_TYPES,
   COUNT_METHODS,
   AppError,
@@ -9,8 +15,23 @@ const {
   assertTransition,
   isAllowedAction,
   canSeeSystemQty,
+  taskDisplayStatus,
+  taskProgress,
+  taskActions,
+  scopeSummary,
+  summarizeTasks,
+  parseOptionalText,
+  parseTaskFilters,
   computeVariance,
   isRecountRequired,
+  RECOUNT_QUEUE_STATUSES,
+  RECOUNT_SEVERITIES,
+  RECOUNT_HIGH_FACTOR,
+  RECOUNT_CLOSED_PLAN_STATUSES,
+  recountQueueStatus,
+  recountSeverity,
+  parseRecountQueueFilters,
+  summarizeRecountQueue,
   defaultAssignmentType,
   includeEmptyBinsDefault,
   assertDueDate,
@@ -34,16 +55,18 @@ const {
   getPlan,
   insertHistory,
   getScopeTypes,
+  isPlanCounter,
   BIN_LOCATION_JOINS,
   LOCATION_SCOPE_FILTER,
   ITEM_SCOPE_FILTER,
+  OPEN_TASK_SQL,
+  nextDocumentNumber,
   likePattern,
 } = require("../utils/cycleCountDb");
 
 const MAX_BATCH_LINES = 500;
 const MAX_TARGETS = 2000;
 const MAX_SPLIT_COUNTERS = 50;
-const OPEN_TASK_STATUSES = [ASSIGNMENT_STATUS.ASSIGNED, ASSIGNMENT_STATUS.IN_PROGRESS];
 
 // ======================================================
 // HELPERS
@@ -112,7 +135,7 @@ const lockOwnedOpenTask = async (client, assignmentId, user) => {
 };
 
 const startCounting = async (client, plan, task) => {
-  if (task.assignment_status === ASSIGNMENT_STATUS.ASSIGNED) {
+  if (task.assignment_status !== ASSIGNMENT_STATUS.IN_PROGRESS) {
     await client.query(
       `UPDATE cycle_count_task_assignments
        SET assignment_status = 'In Progress', started_at = COALESCE(started_at, CURRENT_TIMESTAMP), updated_at = CURRENT_TIMESTAMP
@@ -132,6 +155,24 @@ const startCounting = async (client, plan, task) => {
   return plan.count_status;
 };
 
+const ensureTaskNumber = async (client, task) => {
+  if (task.task_number) return task.task_number;
+  const taskNumber = await nextDocumentNumber(client, TASK_NUMBER_PREFIX);
+  await client.query(
+    "UPDATE cycle_count_task_assignments SET task_number = $2 WHERE assignment_id = $1",
+    [task.assignment_id, taskNumber]
+  );
+  return taskNumber;
+};
+
+const saveCounterRemarks = async (client, task, counterRemarks) => {
+  if (counterRemarks === undefined) return;
+  await client.query(
+    "UPDATE cycle_count_task_assignments SET counter_remarks = $2, updated_at = CURRENT_TIMESTAMP WHERE assignment_id = $1",
+    [task.assignment_id, counterRemarks]
+  );
+};
+
 const lineResult = (plan, line, countedQty) => {
   const variance = computeVariance({
     systemQty: line.system_qty,
@@ -149,7 +190,7 @@ exports.getAssignments = async (req, res) => {
   try {
     const planId = requireUuidParam(req.params.id, "plan");
     const { rows } = await pool.query(
-      `SELECT t.assignment_id, t.assigned_user_id, u.name AS assigned_to_name, u.employee_id, u.role, u.phone,
+      `SELECT t.assignment_id, t.task_number, t.assigned_user_id, u.name AS assigned_to_name, u.employee_id, u.role, u.phone,
               t.assignment_type, t.recount_round, t.assignment_status, t.due_date::text AS due_date,
               t.target_count_qty, t.assigned_at, t.started_at, t.completed_at, t.remarks, t.allow_reassign,
               ab.name AS assigned_by_name, h.count_status AS plan_status,
@@ -472,6 +513,7 @@ const assignTargets = async (client, plan, { counter, type, targetIds, dueDate, 
     [plan.cycle_count_id, counter.id, type, dueDate, targetQty, remarks, user.id, allowReassign]
   );
   const task = tasks[0];
+  task.task_number = await ensureTaskNumber(client, task);
   const column = type === "BIN" ? "bin_id" : "item_id";
 
   await client.query(
@@ -543,7 +585,7 @@ exports.createAssignment = async (req, res) => {
     return res.status(201).json({
       success: true,
       message: `${result.targets} ${result.task.assignment_type === "BIN" ? "bin(s)" : "item(s)"} assigned to ${result.counter.name} (${result.lines} count lines).`,
-      data: { assignment_id: result.task.assignment_id, targets: result.targets, lines: result.lines },
+      data: { assignment_id: result.task.assignment_id, task_number: result.task.task_number, targets: result.targets, lines: result.lines },
     });
   } catch (error) {
     return sendError(res, error, "Failed to assign the counter.");
@@ -657,6 +699,7 @@ exports.splitAssignments = async (req, res) => {
         });
         assignments.push({
           assignment_id: task.assignment_id,
+          task_number: task.task_number,
           assigned_user_id: counter.id,
           counter_name: counter.name,
           targets: chunk.targetIds.length,
@@ -889,13 +932,185 @@ const TASK_PROGRESS = `
     SELECT COUNT(*)::int AS targets FROM cycle_count_assignment_targets x WHERE x.assignment_id = t.assignment_id
   ) tg ON true`;
 
+const TASK_DISPLAY_SQL = "CASE WHEN h.count_status = ANY($1) THEN $2 ELSE t.assignment_status END";
+
+const TASK_SCOPE = `
+  LEFT JOIN LATERAL (
+    SELECT MIN(s.label) AS scope_from, MAX(s.label) AS scope_to
+    FROM (
+      SELECT COALESCE(b.bin_code, i.item_code) AS label
+      FROM cycle_count_assignment_targets x
+      LEFT JOIN warehouse_bins b ON b.bin_id = x.bin_id
+      LEFT JOIN items i ON i.id = x.item_id
+      WHERE x.assignment_id = t.assignment_id
+      UNION ALL
+      SELECT CASE WHEN t.assignment_type = 'ITEM' THEN i.item_code ELSE b.bin_code END
+      FROM cycle_count_dtl d
+      JOIN warehouse_bins b ON b.bin_id = d.bin_id
+      JOIN items i ON i.id = d.item_id
+      WHERE d.assignment_id = t.assignment_id
+    ) s
+  ) sc ON true`;
+
+const TASK_FROM = `
+  FROM cycle_count_task_assignments t
+  JOIN cycle_count_hdr h ON h.cycle_count_id = t.cycle_count_id
+  JOIN warehouses w ON w.warehouse_id = h.warehouse_id
+  JOIN user_master u ON u.id = t.assigned_user_id`;
+
+const visibleTaskFilter = (req, values) => {
+  values.push(ASSIGNMENT_STATUS.CANCELLED);
+  const conditions = [`t.assignment_status <> $${values.length}`];
+  if (!req.permissions.manage) {
+    values.push(req.user.id);
+    conditions.push(`t.assigned_user_id = $${values.length}`);
+  }
+  return conditions;
+};
+
+const buildTaskFilter = (req, filters) => {
+  const values = [TASK_CLOSED_PLAN_STATUSES, TASK_CLOSED_STATUS];
+  const conditions = visibleTaskFilter(req, values);
+  if (filters.assignedUserId && req.permissions.manage) {
+    values.push(filters.assignedUserId);
+    conditions.push(`t.assigned_user_id = $${values.length}`);
+  }
+  if (filters.warehouseId) {
+    values.push(filters.warehouseId);
+    conditions.push(`h.warehouse_id = $${values.length}`);
+  }
+  if (filters.status === TASK_CLOSED_STATUS) {
+    conditions.push("h.count_status = ANY($1)");
+  } else if (filters.status) {
+    values.push(filters.status);
+    conditions.push(`t.assignment_status = $${values.length}`, "NOT (h.count_status = ANY($1))");
+  }
+  if (filters.search) {
+    values.push(likePattern(filters.search));
+    const p = `$${values.length}`;
+    conditions.push(`(t.task_number ILIKE ${p} OR h.count_number ILIKE ${p} OR u.name ILIKE ${p} OR u.employee_id ILIKE ${p}
+      OR EXISTS (SELECT 1 FROM cycle_count_assignment_targets x
+                 LEFT JOIN warehouse_bins b ON b.bin_id = x.bin_id
+                 LEFT JOIN items i ON i.id = x.item_id
+                 WHERE x.assignment_id = t.assignment_id AND (b.bin_code ILIKE ${p} OR i.item_code ILIKE ${p}))
+      OR EXISTS (SELECT 1 FROM cycle_count_dtl d
+                 JOIN warehouse_bins b ON b.bin_id = d.bin_id
+                 JOIN items i ON i.id = d.item_id
+                 WHERE d.assignment_id = t.assignment_id AND (b.bin_code ILIKE ${p} OR i.item_code ILIKE ${p})))`);
+  }
+  return { values, where: conditions.join(" AND ") };
+};
+
+exports.getTasks = async (req, res) => {
+  try {
+    const filters = parseTaskFilters(req.query);
+    const { page, limit, offset } = parsePaging(req.query, 10, 100);
+    const { values, where } = buildTaskFilter(req, filters);
+
+    const [list, summary] = await Promise.all([
+      pool.query(
+        `SELECT t.assignment_id, t.task_number, t.cycle_count_id, h.count_number, h.count_type, h.count_mode,
+                h.count_status AS plan_status, h.warehouse_id, w.warehouse_code, w.warehouse_name,
+                t.assignment_type AS scope_type, t.recount_round, t.assignment_status,
+                ${TASK_DISPLAY_SQL} AS display_status, t.due_date::text AS due_date,
+                t.assigned_user_id, u.name AS assignee_name, u.employee_id AS assignee_employee_id,
+                t.assigned_at, t.started_at, t.completed_at, ln.lines_total, ln.lines_counted, tg.targets,
+                sc.scope_from, sc.scope_to, COUNT(*) OVER ()::int AS total_count
+         ${TASK_FROM}
+         ${TASK_PROGRESS}
+         ${TASK_SCOPE}
+         WHERE ${where}
+         ORDER BY (t.assignment_status IN (${OPEN_TASK_SQL}) AND NOT (h.count_status = ANY($1))) DESC,
+                  t.due_date NULLS LAST, t.assigned_at DESC, t.task_number
+         LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
+        [...values, limit, offset]
+      ),
+      pool.query(
+        `SELECT ${TASK_DISPLAY_SQL} AS display_status, COUNT(*)::int AS tasks,
+                COALESCE(SUM(CASE WHEN ln.lines_total > 0 THEN ln.lines_counted * 100.0 / ln.lines_total ELSE 0 END), 0)::float8 AS progress_sum,
+                COUNT(*) FILTER (WHERE COALESCE(ln.lines_total, 0) = 0)::int AS empty_tasks
+         ${TASK_FROM}
+         ${TASK_PROGRESS}
+         WHERE ${where}
+         GROUP BY 1`,
+        values
+      ),
+    ]);
+
+    const total = list.rows.length ? list.rows[0].total_count : 0;
+    return res.json({
+      success: true,
+      data: list.rows.map(({ total_count, scope_from, scope_to, ...row }) => {
+        const isOwner = row.assigned_user_id === req.user.id;
+        return {
+          ...row,
+          plan_type: COUNT_TYPE_LABELS[row.count_type] || row.count_type,
+          scope_summary: scopeSummary(scope_from, scope_to),
+          progress_pct: taskProgress(row.lines_counted, row.lines_total, row.display_status),
+          is_owner: isOwner,
+          ...taskActions({
+            isOwner,
+            assignmentStatus: row.assignment_status,
+            planStatus: row.plan_status,
+            recountRound: row.recount_round,
+            linesTotal: row.lines_total,
+            linesCounted: row.lines_counted,
+          }),
+        };
+      }),
+      summary: summarizeTasks(summary.rows),
+      pagination: pagination(page, limit, total),
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to load the count tasks.");
+  }
+};
+
+exports.getTaskOptions = async (req, res) => {
+  try {
+    const values = [];
+    const where = visibleTaskFilter(req, values).join(" AND ");
+    const manage = Boolean(req.permissions.manage);
+    const [warehouses, assignees] = await Promise.all([
+      pool.query(
+        `SELECT DISTINCT w.warehouse_id, w.warehouse_code, w.warehouse_name
+         ${TASK_FROM}
+         WHERE ${where}
+         ORDER BY w.warehouse_name`,
+        values
+      ),
+      manage
+        ? pool.query(
+          `SELECT DISTINCT u.id, u.name, u.employee_id
+           ${TASK_FROM}
+           WHERE ${where}
+           ORDER BY u.name`,
+          values
+        )
+        : Promise.resolve({ rows: [] }),
+    ]);
+    return res.json({
+      success: true,
+      data: {
+        statuses: TASK_DISPLAY_STATUSES,
+        countMethods: COUNT_METHODS,
+        warehouses: warehouses.rows,
+        assignees: assignees.rows,
+        can_view_all: manage,
+      },
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to load the task filters.");
+  }
+};
+
 exports.getMyTasks = async (req, res) => {
   try {
     const { page, limit, offset } = parsePaging(req.query, 20, 100);
     const values = [req.user.id];
     const conditions = ["t.assigned_user_id = $1", "t.assignment_status <> 'Cancelled'"];
     if (req.query.status === "open") {
-      conditions.push("t.assignment_status IN ('Assigned', 'In Progress')", "h.count_status IN ('Released', 'In Progress')");
+      conditions.push(`t.assignment_status IN (${OPEN_TASK_SQL})`, "h.count_status IN ('Released', 'In Progress')");
     } else if (req.query.status === "done") {
       conditions.push("(t.assignment_status = 'Submitted' OR h.count_status NOT IN ('Released', 'In Progress'))");
     }
@@ -914,7 +1129,7 @@ exports.getMyTasks = async (req, res) => {
        LEFT JOIN user_master ab ON ab.id = t.assigned_by
        ${TASK_PROGRESS}
        WHERE ${conditions.join(" AND ")}
-       ORDER BY (t.assignment_status IN ('Assigned', 'In Progress')) DESC, t.due_date NULLS LAST, t.assigned_at DESC
+       ORDER BY (t.assignment_status IN (${OPEN_TASK_SQL})) DESC, t.due_date NULLS LAST, t.assigned_at DESC
        LIMIT $2 OFFSET $3`,
       values
     );
@@ -935,12 +1150,12 @@ const loadTaskForUser = async (assignmentId, user, permissions) => {
   const { rows } = await pool.query(
     `SELECT t.*, t.due_date::text AS due_date, h.count_number, h.count_type, h.count_mode, h.count_status,
             h.plan_date::text AS plan_date, h.warehouse_id, w.warehouse_code, w.warehouse_name,
-            ab.name AS assigned_by_name, ln.lines_total, ln.lines_counted, tg.targets
-     FROM cycle_count_task_assignments t
-     JOIN cycle_count_hdr h ON h.cycle_count_id = t.cycle_count_id
-     JOIN warehouses w ON w.warehouse_id = h.warehouse_id
+            u.name AS assignee_name, u.employee_id AS assignee_employee_id,
+            ab.name AS assigned_by_name, ln.lines_total, ln.lines_counted, tg.targets, sc.scope_from, sc.scope_to
+     ${TASK_FROM}
      LEFT JOIN user_master ab ON ab.id = t.assigned_by
      ${TASK_PROGRESS}
+     ${TASK_SCOPE}
      WHERE t.assignment_id = $1`,
     [assignmentId]
   );
@@ -954,6 +1169,25 @@ const loadTaskForUser = async (assignmentId, user, permissions) => {
   }
   return { task, isOwner };
 };
+
+const taskState = (task, isOwner) => ({
+  task_number: task.task_number,
+  counter_remarks: task.counter_remarks,
+  assignment_status: task.assignment_status,
+  display_status: taskDisplayStatus(task.assignment_status, task.count_status),
+  lines_total: task.lines_total,
+  lines_counted: task.lines_counted,
+  progress_pct: taskProgress(task.lines_counted, task.lines_total, taskDisplayStatus(task.assignment_status, task.count_status)),
+  is_owner: isOwner,
+  ...taskActions({
+    isOwner,
+    assignmentStatus: task.assignment_status,
+    planStatus: task.count_status,
+    recountRound: task.recount_round,
+    linesTotal: task.lines_total,
+    linesCounted: task.lines_counted,
+  }),
+});
 
 exports.getMyTask = async (req, res) => {
   try {
@@ -970,15 +1204,16 @@ exports.getMyTask = async (req, res) => {
        ORDER BY b.bin_code, i.item_name`,
       [task.assignment_id]
     );
+    const { scope_from, scope_to, targets: targetCount, ...rest } = task;
     return res.json({
       success: true,
       data: {
-        ...task,
+        ...rest,
+        target_count: targetCount,
+        plan_type: COUNT_TYPE_LABELS[task.count_type] || task.count_type,
+        scope_summary: scopeSummary(scope_from, scope_to),
         targets,
-        is_owner: isOwner,
-        can_edit: isOwner && OPEN_TASK_STATUSES.includes(task.assignment_status) &&
-          [PLAN_STATUS.RELEASED, PLAN_STATUS.IN_PROGRESS].includes(task.count_status),
-        can_add_found: isOwner && task.recount_round === 0,
+        ...taskState(task, isOwner),
       },
     });
   } catch (error) {
@@ -1014,6 +1249,7 @@ exports.getMyTaskLines = async (req, res) => {
               d.recount_round, d.count_method, d.counted_at, d.remarks,
               CASE WHEN d.count_status = 'Recount' THEN NULL ELSE d.counted_qty::float8 END AS counted_qty,
               d.system_qty::float8 AS system_qty,
+              CASE WHEN d.count_status = 'Recount' THEN NULL ELSE d.variance_qty::float8 END AS variance_qty,
               COUNT(*) OVER ()::int AS total_count
        FROM cycle_count_dtl d
        JOIN warehouse_bins b ON b.bin_id = d.bin_id
@@ -1028,11 +1264,13 @@ exports.getMyTaskLines = async (req, res) => {
     const total = rows.length ? rows[0].total_count : 0;
     return res.json({
       success: true,
-      data: rows.map(({ total_count, system_qty, ...line }) => ({
+      data: rows.map(({ total_count, system_qty, variance_qty, ...line }) => ({
         ...line,
         system_qty: showSystemQty ? system_qty : null,
+        variance_qty: showSystemQty ? variance_qty : null,
       })),
       can_see_system_qty: showSystemQty,
+      task: taskState(task, isOwner),
       pagination: pagination(page, limit, total),
     });
   } catch (error) {
@@ -1040,9 +1278,10 @@ exports.getMyTaskLines = async (req, res) => {
   }
 };
 
-const parseCountEntries = (rawLines) => {
-  if (!Array.isArray(rawLines) || rawLines.length === 0) {
-    throw new AppError(400, "Enter at least one count.");
+const parseCountEntries = (rawLines, allowEmpty) => {
+  if (allowEmpty && (rawLines === undefined || rawLines === null)) return [];
+  if (!Array.isArray(rawLines) || (rawLines.length === 0 && !allowEmpty)) {
+    throw new AppError(400, allowEmpty ? "Send the count lines as a list." : "Enter at least one count or the counter remarks.");
   }
   if (rawLines.length > MAX_BATCH_LINES) {
     throw new AppError(400, `Save at most ${MAX_BATCH_LINES} lines at a time.`);
@@ -1073,9 +1312,24 @@ const parseCountEntries = (rawLines) => {
 
 exports.saveCounts = async (req, res) => {
   try {
-    const entries = parseCountEntries(req.body && req.body.lines);
+    const body = req.body || {};
+    const counterRemarks = parseOptionalText(body.counter_remarks, 500);
+    const entries = parseCountEntries(body.lines, counterRemarks !== undefined);
     const result = await withTransaction(async (client) => {
       const { plan, task } = await lockOwnedOpenTask(client, req.params.assignmentId, req.user);
+      await saveCounterRemarks(client, task, counterRemarks);
+      if (!entries.length) {
+        await insertHistory(client, {
+          plan,
+          action: "COUNTER_REMARKS_SAVED",
+          previousStatus: plan.count_status,
+          newStatus: plan.count_status,
+          remarks: counterRemarks,
+          details: { assignment_id: task.assignment_id },
+          user: req.user,
+        });
+        return { saved: 0, assignment_status: task.assignment_status };
+      }
       const round = task.recount_round;
 
       const { rows: lines } = await client.query(
@@ -1141,13 +1395,15 @@ exports.saveCounts = async (req, res) => {
         action: round === 0 ? "COUNT_SAVED" : "RECOUNT_SAVED",
         previousStatus: plan.count_status,
         newStatus: newPlanStatus,
+        remarks: counterRemarks || null,
         details: { assignment_id: task.assignment_id, round, lines: updates.length },
         user: req.user,
       });
-      return { saved: updates.length };
+      return { saved: updates.length, assignment_status: ASSIGNMENT_STATUS.IN_PROGRESS };
     });
 
-    return res.json({ success: true, message: `${result.saved} count(s) saved.`, data: result });
+    const message = result.saved ? `${result.saved} count(s) saved.` : "Counter remarks saved.";
+    return res.json({ success: true, message, data: result });
   } catch (error) {
     return sendError(res, error, "Failed to save the counts.");
   }
@@ -1310,8 +1566,48 @@ exports.addFoundItem = async (req, res) => {
   }
 };
 
+exports.pauseTask = async (req, res) => {
+  try {
+    const counterRemarks = parseOptionalText((req.body || {}).counter_remarks, 500);
+    const result = await withTransaction(async (client) => {
+      const { plan, task } = await lockOwnedOpenTask(client, req.params.assignmentId, req.user);
+      if (task.assignment_status !== ASSIGNMENT_STATUS.IN_PROGRESS) {
+        throw new AppError(409, task.assignment_status === ASSIGNMENT_STATUS.PAUSED
+          ? "This task is already paused."
+          : "Only a task in progress can be paused. Save a count first.");
+      }
+      await saveCounterRemarks(client, task, counterRemarks);
+      await client.query(
+        `UPDATE cycle_count_task_assignments SET
+           assignment_status = $2, updated_at = CURRENT_TIMESTAMP
+         WHERE assignment_id = $1`,
+        [task.assignment_id, ASSIGNMENT_STATUS.PAUSED]
+      );
+      await insertHistory(client, {
+        plan,
+        action: "TASK_PAUSED",
+        previousStatus: plan.count_status,
+        newStatus: plan.count_status,
+        remarks: counterRemarks || null,
+        details: { assignment_id: task.assignment_id, from: task.assignment_status },
+        user: req.user,
+      });
+      return task;
+    });
+
+    return res.json({
+      success: true,
+      message: `Count task ${result.task_number} paused.`,
+      data: { assignment_id: result.assignment_id, assignment_status: ASSIGNMENT_STATUS.PAUSED },
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to pause the count task.");
+  }
+};
+
 exports.submitTask = async (req, res) => {
   try {
+    const counterRemarks = parseOptionalText((req.body || {}).counter_remarks, 500);
     const result = await withTransaction(async (client) => {
       const { plan, task } = await lockOwnedOpenTask(client, req.params.assignmentId, req.user);
       const { rows } = await client.query(
@@ -1320,8 +1616,9 @@ exports.submitTask = async (req, res) => {
         [task.assignment_id]
       );
       if (rows[0].pending > 0) {
-        throw new AppError(409, `${rows[0].pending} line(s) are not counted yet.`);
+        throw new AppError(409, `${rows[0].pending} line(s) are not counted yet.`, { pending: rows[0].pending });
       }
+      await saveCounterRemarks(client, task, counterRemarks);
 
       const newPlanStatus = await startCounting(client, plan, task);
       await client.query(
@@ -1336,13 +1633,18 @@ exports.submitTask = async (req, res) => {
         action: "TASK_SUBMITTED",
         previousStatus: plan.count_status,
         newStatus: newPlanStatus,
+        remarks: counterRemarks || null,
         details: { assignment_id: task.assignment_id, round: task.recount_round },
         user: req.user,
       });
-      return { plan };
+      return { plan, task };
     });
 
-    return res.json({ success: true, message: `Count task for ${result.plan.count_number} submitted.` });
+    return res.json({
+      success: true,
+      message: `Count task ${result.task.task_number} for ${result.plan.count_number} submitted.`,
+      data: { assignment_id: result.task.assignment_id, assignment_status: ASSIGNMENT_STATUS.SUBMITTED },
+    });
   } catch (error) {
     return sendError(res, error, "Failed to submit the count task.");
   }
@@ -1352,89 +1654,381 @@ exports.submitTask = async (req, res) => {
 // RECOUNT
 // ======================================================
 
+const RECOUNT_LINE_RANK = (qty, pct, value) => `CASE
+    WHEN ${qty} <> 0 AND h.high_value_threshold > 0 AND ABS(${value}) >= h.high_value_threshold THEN 4
+    WHEN ${pct} IS NOT NULL AND ABS(${pct}) > h.tolerance_percent * $3 THEN 3
+    WHEN ${pct} IS NOT NULL AND ABS(${pct}) > h.tolerance_percent THEN 2
+    ELSE 1 END`;
+
+const SENT_LINE_JOINS = `
+  JOIN cycle_count_dtl d ON d.cycle_count_dtl_id = x.cycle_count_dtl_id
+  CROSS JOIN LATERAL (SELECT x.previous_qty - d.system_qty AS qty) sv
+  LEFT JOIN cycle_count_recounts px ON px.cycle_count_dtl_id = x.cycle_count_dtl_id AND px.recount_round = x.recount_round - 1
+  LEFT JOIN LATERAL (
+    SELECT t0.assigned_user_id
+    FROM cycle_count_assignment_targets g
+    JOIN cycle_count_task_assignments t0 ON t0.assignment_id = g.assignment_id
+    WHERE g.cycle_count_id = d.cycle_count_id AND (g.bin_id = d.bin_id OR g.item_id = d.item_id)
+    LIMIT 1
+  ) fc ON px.recount_id IS NULL`;
+
+const SENT_LINE_COLUMNS = `
+  COALESCE(px.recount_by, fc.assigned_user_id) AS first_counter_id, sv.qty AS var_qty,
+  CASE WHEN d.system_qty = 0 THEN CASE WHEN sv.qty = 0 THEN 0 END ELSE ROUND(sv.qty * 100 / d.system_qty, 2) END AS var_pct,
+  ROUND(sv.qty * COALESCE(d.unit_cost, 0), 2) AS var_value`;
+
+const RECOUNT_QUEUE_SQL = `
+  WITH queue_lines AS (
+    SELECT d.cycle_count_id, NULL::uuid AS assignment_id, d.bin_id, d.item_id, d.counted_by AS first_counter_id,
+           d.variance_qty AS var_qty, d.variance_percent AS var_pct, d.variance_value AS var_value,
+           d.recount_round, d.counted_at AS activity_at
+    FROM cycle_count_dtl d
+    JOIN cycle_count_hdr h ON h.cycle_count_id = d.cycle_count_id
+    WHERE h.count_status = $4 AND h.recount_enabled AND d.recount_required
+      AND d.count_status IN ('Counted', 'Recounted') AND d.recount_round < h.max_recount_rounds
+      AND NOT EXISTS (
+        SELECT 1 FROM cycle_count_task_assignments ot
+        WHERE ot.assignment_id = d.assignment_id AND ot.assignment_status IN (${OPEN_TASK_SQL})
+      )
+    UNION ALL
+    SELECT t.cycle_count_id, t.assignment_id, d.bin_id, d.item_id, ${SENT_LINE_COLUMNS},
+           x.recount_round, x.recount_at
+    FROM cycle_count_task_assignments t
+    JOIN cycle_count_recounts x ON x.assignment_id = t.assignment_id AND x.recount_round = t.recount_round
+    ${SENT_LINE_JOINS}
+    WHERE t.recount_round > 0 AND t.assignment_status <> 'Cancelled'
+  ),
+  queue_rows AS (
+    SELECT l.cycle_count_id, l.assignment_id,
+           COUNT(*)::int AS line_count, COUNT(DISTINCT l.item_id)::int AS sku_count,
+           COALESCE(SUM(l.var_qty), 0)::float8 AS variance_qty, COALESCE(SUM(ABS(l.var_qty)), 0)::float8 AS abs_variance,
+           COALESCE(SUM(l.var_value), 0)::float8 AS variance_value, COALESCE(SUM(ABS(l.var_value)), 0)::float8 AS abs_variance_value,
+           MAX(${RECOUNT_LINE_RANK("l.var_qty", "l.var_pct", "l.var_value")}) AS severity_rank,
+           MIN(l.recount_round) AS min_round, MAX(l.recount_round) AS max_round,
+           MIN(b.bin_code) AS bin_from, MAX(b.bin_code) AS bin_to, MIN(i.item_code) AS item_from, MAX(i.item_code) AS item_to,
+           COALESCE(array_agg(DISTINCT fu.name) FILTER (WHERE fu.name IS NOT NULL), '{}') AS first_counters,
+           MAX(l.activity_at) AS line_activity,
+           string_agg(concat_ws(' ', b.bin_code, i.item_code, i.item_name, fu.name), ' ') AS search_text
+    FROM queue_lines l
+    JOIN cycle_count_hdr h ON h.cycle_count_id = l.cycle_count_id
+    JOIN warehouse_bins b ON b.bin_id = l.bin_id
+    JOIN items i ON i.id = l.item_id
+    LEFT JOIN user_master fu ON fu.id = l.first_counter_id
+    GROUP BY l.cycle_count_id, l.assignment_id
+  ),
+  queue AS (
+    SELECT r.*, ($2::text[])[r.severity_rank] AS severity,
+           CASE WHEN r.assignment_id IS NULL THEN 'Queued'
+                WHEN h.count_status = ANY($1) THEN 'Closed'
+                WHEN t.assignment_status = 'Assigned' THEN 'Assigned'
+                WHEN t.assignment_status IN ('In Progress', 'Paused') THEN 'In-Recount'
+                ELSE 'Resolved' END AS queue_status,
+           h.count_number, h.count_type, h.count_mode, h.count_status AS plan_status,
+           h.warehouse_id, w.warehouse_code, w.warehouse_name,
+           h.tolerance_percent::float8 AS tolerance_percent, h.high_value_threshold::float8 AS high_value_threshold,
+           h.max_recount_rounds, t.task_number, t.recount_round, t.assignment_type, t.assignment_status,
+           t.assigned_user_id, u.name AS assignee_name, u.employee_id AS assignee_employee_id,
+           t.due_date::text AS due_date, t.remarks, t.counter_remarks,
+           GREATEST(r.line_activity, t.assigned_at, t.started_at, t.completed_at) AS last_activity,
+           sc.scope_types, tg.assigned_type
+    FROM queue_rows r
+    JOIN cycle_count_hdr h ON h.cycle_count_id = r.cycle_count_id
+    JOIN warehouses w ON w.warehouse_id = h.warehouse_id
+    LEFT JOIN cycle_count_task_assignments t ON t.assignment_id = r.assignment_id
+    LEFT JOIN user_master u ON u.id = t.assigned_user_id
+    LEFT JOIN LATERAL (
+      SELECT array_agg(DISTINCT s.scope_type) AS scope_types FROM cycle_count_scope s WHERE s.cycle_count_id = r.cycle_count_id
+    ) sc ON true
+    LEFT JOIN LATERAL (
+      SELECT CASE WHEN g.bin_id IS NOT NULL THEN 'BIN' ELSE 'ITEM' END AS assigned_type
+      FROM cycle_count_assignment_targets g WHERE g.cycle_count_id = r.cycle_count_id LIMIT 1
+    ) tg ON true
+  )`;
+
+const recountQueueValues = () => [
+  RECOUNT_CLOSED_PLAN_STATUSES,
+  RECOUNT_SEVERITIES,
+  RECOUNT_HIGH_FACTOR,
+  PLAN_STATUS.IN_PROGRESS,
+  RECOUNT_QUEUE_STATUSES,
+];
+
+const buildRecountQueueFilter = (filters) => {
+  const values = recountQueueValues();
+  const conditions = ["q.queue_status = ANY($5)"];
+  if (filters.warehouseId) {
+    values.push(filters.warehouseId);
+    conditions.push(`q.warehouse_id = $${values.length}`);
+  }
+  if (filters.status) {
+    values.push(filters.status);
+    conditions.push(`q.queue_status = $${values.length}`);
+  }
+  if (filters.severity) {
+    values.push(filters.severity);
+    conditions.push(`q.severity = $${values.length}`);
+  }
+  if (filters.search) {
+    values.push(likePattern(filters.search));
+    const p = `$${values.length}`;
+    conditions.push(`(q.count_number ILIKE ${p} OR q.task_number ILIKE ${p} OR q.warehouse_code ILIKE ${p}
+      OR q.warehouse_name ILIKE ${p} OR q.assignee_name ILIKE ${p} OR q.search_text ILIKE ${p})`);
+  }
+  return { values, where: conditions.join(" AND ") };
+};
+
+const queueScopeType = (row) =>
+  row.assignment_type || defaultAssignmentType({ existingType: row.assigned_type, scopeTypes: row.scope_types });
+
+const planIdsCountedBy = async (rows, userId) => {
+  const planIds = [...new Set(rows.map((row) => row.cycle_count_id))];
+  if (!planIds.length) return new Set();
+  const { rows: plans } = await pool.query(
+    `SELECT cycle_count_id FROM cycle_count_task_assignments
+     WHERE cycle_count_id = ANY($1::uuid[]) AND assigned_user_id = $2 AND assignment_status <> 'Cancelled'
+     UNION
+     SELECT cycle_count_id FROM cycle_count_dtl WHERE cycle_count_id = ANY($1::uuid[]) AND counted_by = $2`,
+    [planIds, userId]
+  );
+  return new Set(plans.map((plan) => plan.cycle_count_id));
+};
+
 exports.getRecountQueue = async (req, res) => {
   try {
-    const { page, limit, offset } = parsePaging(req.query, 50, 200);
-    const view = req.query.view === "open" ? "open" : "due";
-    const values = [];
-    const conditions = ["h.count_status IN ('In Progress', 'Reconciled')"];
+    const filters = parseRecountQueueFilters(req.query);
+    const { page, limit, offset } = parsePaging(req.query, 10, 100);
+    const { values, where } = buildRecountQueueFilter(filters);
 
-    if (view === "open") {
-      conditions.push("d.count_status = 'Recount'");
-    } else {
-      conditions.push(
-        "d.recount_required",
-        "d.count_status IN ('Counted', 'Recounted')",
-        "h.recount_enabled",
-        "d.recount_round < h.max_recount_rounds"
-      );
-    }
-    if (isUuid(req.query.warehouse_id)) {
-      values.push(req.query.warehouse_id);
-      conditions.push(`h.warehouse_id = $${values.length}`);
-    }
-    if (isUuid(req.query.plan_id)) {
-      values.push(req.query.plan_id);
-      conditions.push(`h.cycle_count_id = $${values.length}`);
-    }
-    if (!isBlank(req.query.search)) {
-      values.push(likePattern(req.query.search));
-      conditions.push(
-        `(h.count_number ILIKE $${values.length} OR b.bin_code ILIKE $${values.length} OR i.item_code ILIKE $${values.length} OR i.item_name ILIKE $${values.length})`
-      );
-    }
+    const [list, summary] = await Promise.all([
+      pool.query(
+        `${RECOUNT_QUEUE_SQL}
+         SELECT q.*, COUNT(*) OVER ()::int AS total_count
+         FROM queue q
+         WHERE ${where}
+         ORDER BY array_position($5::text[], q.queue_status), q.severity_rank DESC, q.last_activity DESC NULLS LAST,
+                  q.count_number, q.task_number NULLS FIRST
+         LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
+        [...values, limit, offset]
+      ),
+      pool.query(
+        `${RECOUNT_QUEUE_SQL}
+         SELECT q.queue_status, COUNT(*)::int AS rows,
+                COUNT(*) FILTER (WHERE q.severity_rank >= 3)::int AS high_or_critical,
+                COALESCE(SUM(q.abs_variance), 0)::float8 AS abs_variance_sum
+         FROM queue q
+         WHERE ${where}
+         GROUP BY q.queue_status`,
+        values
+      ),
+    ]);
 
-    const where = conditions.join(" AND ");
-    const { rows: counts } = await pool.query(
-      `SELECT
-         COUNT(*) FILTER (WHERE d.recount_required AND d.count_status IN ('Counted', 'Recounted')
-                          AND h.recount_enabled AND d.recount_round < h.max_recount_rounds)::int AS due,
-         COUNT(*) FILTER (WHERE d.count_status = 'Recount')::int AS open
-       FROM cycle_count_dtl d
-       JOIN cycle_count_hdr h ON h.cycle_count_id = d.cycle_count_id
-       WHERE h.count_status IN ('In Progress', 'Reconciled')`
+    const total = list.rows.length ? list.rows[0].total_count : 0;
+    const counterPlans = await planIdsCountedBy(
+      list.rows.filter((row) => !canSeeSystemQty({ count_mode: row.count_mode, count_status: row.plan_status }, { permissions: req.permissions, isCounter: true })),
+      req.user.id
     );
-
-    values.push(limit, offset);
-    const { rows } = await pool.query(
-      `SELECT d.cycle_count_dtl_id, h.cycle_count_id, h.count_number, h.count_mode, w.warehouse_code,
-              b.bin_code, z.zone_name, i.item_code, i.item_name, d.uom, d.batch_number,
-              d.system_qty::float8 AS system_qty, d.counted_qty::float8 AS counted_qty,
-              d.variance_qty::float8 AS variance_qty, d.variance_percent::float8 AS variance_percent,
-              d.variance_value::float8 AS variance_value, d.recount_round, h.max_recount_rounds,
-              d.count_status, d.counted_by, cb.name AS counted_by_name, d.counted_at,
-              au.name AS assigned_to_name, ta.due_date::text AS due_date,
-              (d.variance_percent IS NOT NULL AND ABS(d.variance_percent) > h.tolerance_percent) AS tolerance_breach,
-              (d.variance_percent IS NOT NULL AND ABS(d.variance_percent) > h.tolerance_percent
-                AND d.count_status IN ('Counted', 'Recounted')
-                AND d.recount_round < h.max_recount_rounds) AS mandatory,
-              (d.variance_qty <> 0 AND h.high_value_threshold > 0 AND ABS(d.variance_value) >= h.high_value_threshold) AS high_value,
-              h.tolerance_percent::float8 AS tolerance_percent,
-              COUNT(*) OVER ()::int AS total_count
-       FROM cycle_count_dtl d
-       JOIN cycle_count_hdr h ON h.cycle_count_id = d.cycle_count_id
-       JOIN warehouses w ON w.warehouse_id = h.warehouse_id
-       JOIN warehouse_bins b ON b.bin_id = d.bin_id
-       ${BIN_LOCATION_JOINS}
-       JOIN items i ON i.id = d.item_id
-       LEFT JOIN user_master cb ON cb.id = d.counted_by
-       LEFT JOIN cycle_count_task_assignments ta ON ta.assignment_id = d.assignment_id
-       LEFT JOIN user_master au ON au.id = ta.assigned_user_id
-       WHERE ${where}
-       ORDER BY ABS(COALESCE(d.variance_value, 0)) DESC, h.count_number, b.bin_code
-       LIMIT $${values.length - 1} OFFSET $${values.length}`,
-      values
-    );
-
-    const total = rows.length ? rows[0].total_count : 0;
     return res.json({
       success: true,
-      data: rows.map(({ total_count, ...row }) => row),
-      summary: counts[0],
+      data: list.rows.map(({
+        total_count, search_text, scope_types, assigned_type, severity_rank, line_activity,
+        bin_from, bin_to, item_from, item_to, min_round, max_round, ...row
+      }) => {
+        const scopeType = queueScopeType({ ...row, scope_types, assigned_type });
+        const queued = !row.assignment_id;
+        const showQty = canSeeSystemQty(
+          { count_mode: row.count_mode, count_status: row.plan_status },
+          { permissions: req.permissions, isCounter: counterPlans.has(row.cycle_count_id) }
+        );
+        return {
+          row_type: queued ? "plan" : "task",
+          row_id: row.assignment_id || row.cycle_count_id,
+          ...hideQty(showQty, row, ["variance_qty", "abs_variance", "variance_value", "abs_variance_value"]),
+          show_system_qty: showQty,
+          plan_type: COUNT_TYPE_LABELS[row.count_type] || row.count_type,
+          scope_type: scopeType,
+          scope_summary: scopeType === "ITEM" ? scopeSummary(item_from, item_to) : scopeSummary(bin_from, bin_to),
+          next_round: queued ? min_round + 1 : null,
+          mixed_rounds: min_round !== max_round,
+        };
+      }),
+      summary: summarizeRecountQueue(summary.rows),
       pagination: pagination(page, limit, total),
     });
   } catch (error) {
     return sendError(res, error, "Failed to load the recount queue.");
+  }
+};
+
+exports.getRecountQueueOptions = async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `${RECOUNT_QUEUE_SQL}
+       SELECT DISTINCT q.warehouse_id, q.warehouse_code, q.warehouse_name
+       FROM queue q
+       WHERE q.queue_status = ANY($5)
+       ORDER BY q.warehouse_name`,
+      recountQueueValues()
+    );
+    return res.json({
+      success: true,
+      data: { statuses: RECOUNT_QUEUE_STATUSES, severities: RECOUNT_SEVERITIES, warehouses: rows },
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to load the recount queue filters.");
+  }
+};
+
+const hideQty = (show, line, keys) => (show ? line : { ...line, ...Object.fromEntries(keys.map((key) => [key, null])) });
+
+exports.getRecountPlan = async (req, res) => {
+  try {
+    const planId = requireUuidParam(req.params.id, "plan");
+    const { rows: plans } = await pool.query(
+      `SELECT h.cycle_count_id, h.count_number, h.count_type, h.count_mode, h.count_status, h.plan_date::text AS plan_date,
+              h.warehouse_id, w.warehouse_code, w.warehouse_name, h.tolerance_percent::float8 AS tolerance_percent,
+              h.high_value_threshold::float8 AS high_value_threshold, h.recount_enabled, h.max_recount_rounds,
+              GREATEST(CURRENT_DATE, h.plan_date)::text AS min_due_date
+       FROM cycle_count_hdr h
+       JOIN warehouses w ON w.warehouse_id = h.warehouse_id
+       WHERE h.cycle_count_id = $1`,
+      [planId]
+    );
+    if (!plans.length) {
+      throw new AppError(404, "Count plan not found.");
+    }
+    const plan = plans[0];
+    const [lines, counters, scopeTypes, assignedType, isCounter] = await Promise.all([
+      pool.query(
+        `SELECT d.cycle_count_dtl_id, b.bin_code, z.zone_name, i.item_code, i.item_name, d.uom, d.batch_number,
+                d.system_qty::float8 AS system_qty, d.counted_qty::float8 AS counted_qty,
+                d.variance_qty::float8 AS variance_qty, d.variance_percent::float8 AS variance_percent,
+                d.variance_value::float8 AS variance_value, d.recount_required, d.recount_round, d.count_status,
+                d.counted_by, cb.name AS counted_by_name, d.counted_at,
+                COALESCE(lt.assignment_status IN (${OPEN_TASK_SQL}), false) AS in_open_task
+         FROM cycle_count_dtl d
+         JOIN warehouse_bins b ON b.bin_id = d.bin_id
+         ${BIN_LOCATION_JOINS}
+         JOIN items i ON i.id = d.item_id
+         LEFT JOIN user_master cb ON cb.id = d.counted_by
+         LEFT JOIN cycle_count_task_assignments lt ON lt.assignment_id = d.assignment_id
+         WHERE d.cycle_count_id = $1 AND d.count_status IN ('Counted', 'Recounted')
+         ORDER BY d.recount_required DESC, ABS(COALESCE(d.variance_value, 0)) DESC, b.bin_code, i.item_code`,
+        [planId]
+      ),
+      pool.query(
+        `SELECT id, employee_id, name, role FROM user_master
+         WHERE role = ANY($1) AND COALESCE(status, 'Active') = 'Active'
+         ORDER BY name`,
+        [rolesWith(req.permissionMap, "count")]
+      ),
+      getScopeTypes(pool, planId),
+      getAssignedType(pool, plan),
+      isPlanCounter(pool, planId, req.user.id),
+    ]);
+
+    const canRecount = isAllowedAction("recount", plan.count_status) && plan.recount_enabled;
+    const showQty = canSeeSystemQty(plan, { permissions: req.permissions, isCounter });
+    const firstCounters = new Set(lines.rows.map((line) => line.counted_by));
+    const data = lines.rows.map(({ in_open_task, ...line }) => {
+      const selectable = canRecount && !in_open_task && line.recount_round < plan.max_recount_rounds;
+      const severity = recountSeverity({
+        varianceQty: line.variance_qty,
+        variancePercent: line.variance_percent,
+        varianceValue: line.variance_value,
+      }, plan);
+      return {
+        ...hideQty(showQty, line, ["system_qty", "variance_qty", "variance_percent", "variance_value"]),
+        severity,
+        due: selectable && line.recount_required,
+        selectable,
+        next_round: selectable ? line.recount_round + 1 : null,
+      };
+    });
+
+    return res.json({
+      success: true,
+      data: {
+        plan: {
+          ...plan,
+          plan_type: COUNT_TYPE_LABELS[plan.count_type] || plan.count_type,
+          scope_type: defaultAssignmentType({ existingType: assignedType, scopeTypes }),
+          can_recount: canRecount,
+          show_system_qty: showQty,
+          due_lines: data.filter((line) => line.due).length,
+        },
+        lines: data,
+        counters: counters.rows.map((counter) => ({ ...counter, is_first_counter: firstCounters.has(counter.id) })),
+      },
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to load the plan's recount lines.");
+  }
+};
+
+exports.getRecountTask = async (req, res) => {
+  try {
+    const assignmentId = requireUuidParam(req.params.assignmentId, "task");
+    const { rows: tasks } = await pool.query(
+      `SELECT t.assignment_id, t.task_number, t.cycle_count_id, t.recount_round, t.assignment_type, t.assignment_status,
+              t.due_date::text AS due_date, t.remarks, t.counter_remarks, t.assigned_user_id, u.name AS assignee_name,
+              u.employee_id AS assignee_employee_id, t.assigned_at, t.started_at, t.completed_at,
+              h.count_number, h.count_type, h.count_mode, h.count_status, h.warehouse_id, w.warehouse_code, w.warehouse_name,
+              h.tolerance_percent::float8 AS tolerance_percent, h.high_value_threshold::float8 AS high_value_threshold,
+              h.max_recount_rounds
+       FROM cycle_count_task_assignments t
+       JOIN cycle_count_hdr h ON h.cycle_count_id = t.cycle_count_id
+       JOIN warehouses w ON w.warehouse_id = h.warehouse_id
+       JOIN user_master u ON u.id = t.assigned_user_id
+       WHERE t.assignment_id = $1 AND t.recount_round > 0`,
+      [assignmentId]
+    );
+    if (!tasks.length) {
+      throw new AppError(404, "Recount task not found.");
+    }
+    const task = tasks[0];
+    const [lines, isCounter] = await Promise.all([
+      pool.query(
+        `SELECT d.cycle_count_dtl_id, b.bin_code, z.zone_name, i.item_code, i.item_name, d.uom, d.batch_number,
+                d.system_qty::float8 AS system_qty, x.previous_qty::float8 AS previous_qty, x.recount_qty::float8 AS recount_qty,
+                ru.name AS recount_by_name, x.recount_at, d.count_status, fu.name AS first_counter_name,
+                v.var_qty::float8 AS variance_qty, v.var_pct::float8 AS variance_percent, v.var_value::float8 AS variance_value
+         FROM cycle_count_recounts x
+         ${SENT_LINE_JOINS}
+         CROSS JOIN LATERAL (SELECT ${SENT_LINE_COLUMNS}) v
+         JOIN warehouse_bins b ON b.bin_id = d.bin_id
+         ${BIN_LOCATION_JOINS}
+         JOIN items i ON i.id = d.item_id
+         LEFT JOIN user_master ru ON ru.id = x.recount_by
+         LEFT JOIN user_master fu ON fu.id = v.first_counter_id
+         WHERE x.assignment_id = $1 AND x.recount_round = $2
+         ORDER BY b.bin_code, i.item_code`,
+        [assignmentId, task.recount_round]
+      ),
+      isPlanCounter(pool, task.cycle_count_id, req.user.id),
+    ]);
+
+    const showQty = canSeeSystemQty(task, { permissions: req.permissions, isCounter });
+    return res.json({
+      success: true,
+      data: {
+        task: {
+          ...task,
+          plan_type: COUNT_TYPE_LABELS[task.count_type] || task.count_type,
+          queue_status: recountQueueStatus(task.assignment_status, task.count_status),
+          show_system_qty: showQty,
+        },
+        lines: lines.rows.map((line) => ({
+          ...hideQty(showQty, line, ["system_qty", "previous_qty", "recount_qty", "variance_qty", "variance_percent", "variance_value"]),
+          severity: recountSeverity({
+            varianceQty: line.variance_qty,
+            variancePercent: line.variance_percent,
+            varianceValue: line.variance_value,
+          }, task),
+        })),
+      },
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to load the recount task.");
   }
 };
 
@@ -1454,13 +2048,24 @@ exports.createRecount = async (req, res) => {
       }
       const counter = await getActiveCounter(client, body.assigned_user_id, rolesWith(req.permissionMap, "count"));
       const dueDate = parseDueDate(body.due_date);
+      await assertDueDateForPlan(client, plan, dueDate);
       const remarks = cleanText(body.remarks, 500);
+      const allowReassign = parseBoolean(body.allow_reassign, true);
+      if (allowReassign === undefined) {
+        throw new AppError(400, "Allow reassign must be true or false.");
+      }
+      const type = defaultAssignmentType({
+        existingType: await getAssignedType(client, plan),
+        scopeTypes: await getScopeTypes(client, plan.cycle_count_id),
+      });
 
       const { rows: lines } = await client.query(
-        `SELECT cycle_count_dtl_id, count_status, recount_round, counted_qty, counted_by
-         FROM cycle_count_dtl
-         WHERE cycle_count_dtl_id = ANY($1::uuid[]) AND cycle_count_id = $2
-         FOR UPDATE`,
+        `SELECT d.cycle_count_dtl_id, d.count_status, d.recount_round, d.counted_qty, d.counted_by,
+                EXISTS (SELECT 1 FROM cycle_count_task_assignments t
+                        WHERE t.assignment_id = d.assignment_id AND t.assignment_status IN (${OPEN_TASK_SQL})) AS in_open_task
+         FROM cycle_count_dtl d
+         WHERE d.cycle_count_dtl_id = ANY($1::uuid[]) AND d.cycle_count_id = $2
+         FOR UPDATE OF d`,
         [lineIds, plan.cycle_count_id]
       );
       if (lines.length !== lineIds.length) {
@@ -1468,6 +2073,9 @@ exports.createRecount = async (req, res) => {
       }
       if (lines.some((line) => ![LINE_STATUS.COUNTED, LINE_STATUS.RECOUNTED].includes(line.count_status))) {
         throw new AppError(409, "Only counted lines can be sent for recount.");
+      }
+      if (lines.some((line) => line.in_open_task)) {
+        throw new AppError(409, "Some lines are still in an open count task. Send them for recount after that task is submitted.");
       }
       const rounds = new Set(lines.map((line) => line.recount_round + 1));
       if (rounds.size > 1) {
@@ -1481,8 +2089,8 @@ exports.createRecount = async (req, res) => {
       const { rows: tasks } = await client.query(
         `INSERT INTO cycle_count_task_assignments
            (cycle_count_id, assigned_user_id, assignment_type, recount_round, assignment_status,
-            due_date, remarks, assigned_by, assigned_at)
-         VALUES ($1, $2, 'BIN', $3, 'Assigned', $4, $5, $6, CURRENT_TIMESTAMP)
+            due_date, remarks, assigned_by, assigned_at, allow_reassign)
+         VALUES ($1, $2, $7, $3, 'Assigned', $4, $5, $6, CURRENT_TIMESTAMP, $8)
          ON CONFLICT (cycle_count_id, assigned_user_id, recount_round) DO UPDATE SET
            assignment_status = CASE cycle_count_task_assignments.assignment_status
              WHEN 'Cancelled' THEN 'Assigned'
@@ -1493,11 +2101,13 @@ exports.createRecount = async (req, res) => {
            due_date = COALESCE(EXCLUDED.due_date, cycle_count_task_assignments.due_date),
            remarks = COALESCE(EXCLUDED.remarks, cycle_count_task_assignments.remarks),
            assigned_by = EXCLUDED.assigned_by,
+           allow_reassign = EXCLUDED.allow_reassign,
            updated_at = CURRENT_TIMESTAMP
-         RETURNING assignment_id`,
-        [plan.cycle_count_id, counter.id, round, dueDate, remarks, req.user.id]
+         RETURNING assignment_id, task_number, assignment_type`,
+        [plan.cycle_count_id, counter.id, round, dueDate, remarks, req.user.id, type, allowReassign]
       );
       const assignmentId = tasks[0].assignment_id;
+      const taskNumber = await ensureTaskNumber(client, tasks[0]);
 
       await client.query(
         `INSERT INTO cycle_count_recounts (cycle_count_dtl_id, recount_round, assignment_id, previous_qty)
@@ -1533,6 +2143,9 @@ exports.createRecount = async (req, res) => {
       });
       return {
         counter,
+        assignmentId,
+        taskNumber,
+        type: tasks[0].assignment_type,
         round,
         lines: lineIds.length,
         sameCounter: lines.some((line) => line.counted_by === counter.id),
@@ -1543,7 +2156,14 @@ exports.createRecount = async (req, res) => {
     return res.status(201).json({
       success: true,
       message: `${result.lines} line(s) sent to ${result.counter.name} for recount round ${result.round}.${warning}`,
-      data: { round: result.round, lines: result.lines, same_counter: result.sameCounter },
+      data: {
+        assignment_id: result.assignmentId,
+        task_number: result.taskNumber,
+        assignment_type: result.type,
+        round: result.round,
+        lines: result.lines,
+        same_counter: result.sameCounter,
+      },
     });
   } catch (error) {
     return sendError(res, error, "Failed to create the recount.");

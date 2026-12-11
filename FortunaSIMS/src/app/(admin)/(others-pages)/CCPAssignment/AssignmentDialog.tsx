@@ -474,6 +474,7 @@ function AssignmentBody({
 
         <div className="mt-5">
           <CurrentAssignments
+            planNumber={plan.count_number}
             rows={rows}
             loading={rowsLoading}
             error={rowsError}

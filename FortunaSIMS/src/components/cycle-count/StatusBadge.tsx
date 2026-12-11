@@ -28,8 +28,25 @@ const ASSIGN_TONES: Record<string, string> = {
 const TASK_TONES: Record<string, string> = {
   Assigned: "bg-blue-light-50 text-blue-light-700 dark:bg-blue-light-500/15 dark:text-blue-light-300",
   "In Progress": "bg-amber-100 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300",
+  Paused: "bg-purple-100 text-purple-700 dark:bg-purple-500/15 dark:text-purple-300",
   Submitted: "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300",
+  Closed: "bg-slate-600 text-white dark:bg-slate-500/30 dark:text-slate-100",
   Cancelled: "bg-slate-200 text-slate-600 dark:bg-white/10 dark:text-gray-400",
+};
+
+const QUEUE_TONES: Record<string, string> = {
+  Queued: "bg-amber-100 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300",
+  Assigned: TASK_TONES.Assigned,
+  "In-Recount": TASK_TONES.Paused,
+  Resolved: TASK_TONES.Submitted,
+  Closed: "bg-slate-200 text-slate-700 dark:bg-white/10 dark:text-gray-300",
+};
+
+const SEVERITY_TONES: Record<string, string> = {
+  Low: "bg-gray-100 text-gray-700 dark:bg-white/10 dark:text-gray-200",
+  Medium: "bg-purple-100 text-purple-700 dark:bg-purple-500/15 dark:text-purple-300",
+  High: "bg-amber-100 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300",
+  Critical: "bg-rose-100 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300",
 };
 
 const pill =
@@ -59,11 +76,25 @@ export function AssignStatusBadge({ status }: { status: string }) {
   return <span className={cx(pill, ASSIGN_TONES[status] || ASSIGN_TONES["Not Assigned"])}>{status}</span>;
 }
 
+export const taskTone = (status: string) => TASK_TONES[status] || TASK_TONES.Assigned;
+
 export function TaskStatusBadge({ status }: { status: string }) {
-  return <span className={cx(pill, TASK_TONES[status] || TASK_TONES.Assigned)}>{status}</span>;
+  return <span className={cx(pill, taskTone(status))}>{status}</span>;
 }
 
-export function ApprovalBadge({ status }: { status: string | null }) {
+export const queueTone = (status: string) => QUEUE_TONES[status] || QUEUE_TONES.Closed;
+
+export function QueueStatusBadge({ status }: { status: string }) {
+  return <span className={cx(pill, queueTone(status))}>{status}</span>;
+}
+
+export function SeverityBadge({ severity }: { severity: string }) {
+  return <span className={cx(pill, SEVERITY_TONES[severity] || SEVERITY_TONES.Low)}>{severity}</span>;
+}
+
+export const approvalTone = (status: string) => APPROVAL_TONES[status] || APPROVAL_TONES.Pending;
+
+export function ApprovalBadge({ status, bare = false }: { status: string | null; bare?: boolean }) {
   if (!status) return null;
-  return <span className={cx(pill, APPROVAL_TONES[status] || APPROVAL_TONES.Pending)}>Approval: {status}</span>;
+  return <span className={cx(pill, approvalTone(status))}>{bare ? status : `Approval: ${status}`}</span>;
 }

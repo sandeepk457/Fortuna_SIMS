@@ -1,6 +1,11 @@
 import type {
   ApiList,
   ApiOne,
+  CcApprovalDecision,
+  CcApprovalDetail,
+  CcApprovalOptions,
+  CcApprovalPlan,
+  CcApprovalSummary,
   CcAssignableBin,
   CcAssignableItem,
   CcAssignInput,
@@ -16,14 +21,39 @@ import type {
   CcPlanInput,
   CcPlanListRow,
   CcPlanListSummary,
+  CcPostBatch,
+  CcPostBatchDetail,
+  CcPostLine,
+  CcPostOptions,
+  CcPostResult,
+  CcPostSummary,
   CcBin,
+  CcCountEntry,
+  CcFoundItemInput,
   CcRack,
   CcReasonCode,
+  CcReconDecision,
+  CcReconLine,
+  CcReconOptions,
+  CcReconPlan,
+  CcReconSummary,
+  CcRecountInput,
+  CcRecountOptions,
+  CcRecountPlan,
+  CcRecountRow,
+  CcRecountSummary,
+  CcRecountTask,
   CcSettings,
   CcSettingsHistoryRow,
   CcSettingsInput,
   CcSplitInput,
   CcSplitResult,
+  CcTaskDetail,
+  CcTaskLine,
+  CcTaskOptions,
+  CcTaskRow,
+  CcTaskState,
+  CcTaskSummary,
   CcWarehouse,
   CcWarehouseSettings,
   CcZone,
@@ -33,6 +63,7 @@ const API_BASE = `${(process.env.NEXT_PUBLIC_API_URL || "").replace(/\/+$/, "")}
 const TOKEN_KEY = "sims_token";
 const USER_KEY = "sims_user";
 const EXPORT_PAGE_SIZE = 100;
+const LINE_PAGE_SIZE = 200;
 const NETWORK_MESSAGE = "Cannot reach the server. Check that the backend is running and try again.";
 const SESSION_MESSAGE = "Your session has ended. Please sign in again.";
 
@@ -180,17 +211,94 @@ export const ccApi = {
     }),
   cancelAssignment: (assignmentId: string) =>
     request<ApiOne<{ assignment_id: string }> & { message: string }>(`/assignments/${encodeURIComponent(assignmentId)}`, { method: "DELETE" }),
+
+  taskOptions: (signal?: AbortSignal) => request<ApiOne<CcTaskOptions>>("/tasks/options", { signal }),
+  tasks: (query: Query, signal?: AbortSignal) => request<ApiList<CcTaskRow> & { summary: CcTaskSummary }>("/tasks", { query, signal }),
+  task: (id: string, signal?: AbortSignal) => request<ApiOne<CcTaskDetail>>(`/my-tasks/${encodeURIComponent(id)}`, { signal }),
+  taskLines: (id: string, query: Query, signal?: AbortSignal) =>
+    request<ApiList<CcTaskLine> & { can_see_system_qty: boolean; task: CcTaskState }>(`/my-tasks/${encodeURIComponent(id)}/lines`, { query, signal }),
+  saveCounts: (id: string, body: { lines: CcCountEntry[]; counter_remarks: string | null }) =>
+    request<ApiOne<{ saved: number; assignment_status: string }> & { message: string }>(`/my-tasks/${encodeURIComponent(id)}/counts`, { method: "PUT", body }),
+  pauseTask: (id: string, counterRemarks: string | null) =>
+    request<{ success: boolean; message: string }>(`/my-tasks/${encodeURIComponent(id)}/pause`, { method: "POST", body: { counter_remarks: counterRemarks } }),
+  submitTask: (id: string, counterRemarks: string | null) =>
+    request<{ success: boolean; message: string }>(`/my-tasks/${encodeURIComponent(id)}/submit`, { method: "POST", body: { counter_remarks: counterRemarks } }),
+  addFoundItem: (id: string, body: CcFoundItemInput) =>
+    request<{ success: boolean; message: string }>(`/my-tasks/${encodeURIComponent(id)}/found-items`, { method: "POST", body }),
+
+  recountQueue: (query: Query, signal?: AbortSignal) =>
+    request<ApiList<CcRecountRow> & { summary: CcRecountSummary }>("/recount-queue", { query, signal }),
+  recountOptions: (signal?: AbortSignal) => request<ApiOne<CcRecountOptions>>("/recount-queue/options", { signal }),
+  recountPlan: (id: string, signal?: AbortSignal) => request<ApiOne<CcRecountPlan>>(`/recount-queue/plans/${encodeURIComponent(id)}`, { signal }),
+  recountTask: (id: string, signal?: AbortSignal) => request<ApiOne<CcRecountTask>>(`/recount-queue/tasks/${encodeURIComponent(id)}`, { signal }),
+  createRecount: (planId: string, body: CcRecountInput) =>
+    request<ApiOne<{ assignment_id: string; task_number: string; round: number; lines: number; same_counter: boolean }> & { message: string }>(
+      `/plans/${encodeURIComponent(planId)}/recounts`,
+      { method: "POST", body }
+    ),
+  reconLines: (query: Query, signal?: AbortSignal) =>
+    request<ApiList<CcReconLine> & { summary: CcReconSummary }>("/reconciliation/lines", { query, signal }),
+  reconOptions: (signal?: AbortSignal) => request<ApiOne<CcReconOptions>>("/reconciliation/options", { signal }),
+  reconPlans: (query: Query, signal?: AbortSignal) => request<ApiOne<CcReconPlan[]>>("/reconciliation/plans", { query, signal }),
+  reconPlan: (id: string, signal?: AbortSignal) => request<ApiOne<CcReconPlan>>(`/reconciliation/plans/${encodeURIComponent(id)}`, { signal }),
+  saveReconciliation: (planId: string, lines: CcReconDecision[]) =>
+    request<ApiOne<{ saved: number }> & { message: string }>(`/plans/${encodeURIComponent(planId)}/reconciliation`, { method: "PUT", body: { lines } }),
+  reconcilePlan: (id: string) =>
+    request<{ success: boolean; message: string }>(`/plans/${encodeURIComponent(id)}/reconcile`, { method: "POST" }),
+  reopenPlan: (id: string, remarks: string) =>
+    request<{ success: boolean; message: string }>(`/plans/${encodeURIComponent(id)}/reopen`, { method: "POST", body: { remarks } }),
+  submitApproval: (id: string, remarks: string) =>
+    request<{ success: boolean; message: string }>(`/plans/${encodeURIComponent(id)}/submit-approval`, { method: "POST", body: { remarks } }),
+  approvals: (query: Query, signal?: AbortSignal) =>
+    request<ApiList<CcApprovalPlan> & { summary: CcApprovalSummary }>("/approvals", { query, signal }),
+  approvalOptions: (signal?: AbortSignal) => request<ApiOne<CcApprovalOptions>>("/approvals/options", { signal }),
+  approvalPlan: (id: string, signal?: AbortSignal) => request<ApiOne<CcApprovalDetail>>(`/approvals/plans/${encodeURIComponent(id)}`, { signal }),
+  decideApproval: (id: string, decision: CcApprovalDecision, remarks: string) =>
+    request<{ success: boolean; message: string }>(`/plans/${encodeURIComponent(id)}/approval`, { method: "POST", body: { decision, remarks } }),
+  postingLines: (query: Query, signal?: AbortSignal) =>
+    request<ApiList<CcPostLine> & { summary: CcPostSummary }>("/posting/lines", { query, signal }),
+  postingOptions: (signal?: AbortSignal) => request<ApiOne<CcPostOptions>>("/posting/options", { signal }),
+  postPlan: (id: string) => request<ApiOne<CcPostResult> & { message: string }>(`/plans/${encodeURIComponent(id)}/post`, { method: "POST" }),
+  postingBatches: (query: Query, signal?: AbortSignal) => request<ApiList<CcPostBatch>>("/posting/batches", { query, signal }),
+  postingBatch: (id: string, signal?: AbortSignal) => request<ApiOne<CcPostBatchDetail>>(`/posting/batches/${encodeURIComponent(id)}`, { signal }),
+  reverseBatch: (id: string, remarks: string) =>
+    request<ApiOne<CcPostResult> & { message: string }>(`/posting/batches/${encodeURIComponent(id)}/reverse`, { method: "POST", body: { remarks } }),
 };
 
-export async function fetchAllPlans(query: Query) {
-  const all: CcPlanListRow[] = [];
+const fetchAllPages = async <T>(load: (page: number) => Promise<ApiList<T>>) => {
+  const all: T[] = [];
   let page = 1;
   let pages = 1;
   do {
-    const result = await ccApi.plans({ ...query, page, limit: EXPORT_PAGE_SIZE });
+    const result = await load(page);
     all.push(...result.data);
     pages = result.pagination.totalPages;
     page += 1;
   } while (page <= pages);
   return all;
+};
+
+export const fetchAllTasks = (query: Query) => fetchAllPages((page) => ccApi.tasks({ ...query, page, page_size: EXPORT_PAGE_SIZE }));
+
+export async function fetchAllTaskLines(id: string, signal?: AbortSignal) {
+  let canSee = false;
+  let state: CcTaskState | null = null;
+  const lines = await fetchAllPages((page) =>
+    ccApi.taskLines(id, { page, page_size: LINE_PAGE_SIZE }, signal).then((result) => {
+      canSee = result.can_see_system_qty;
+      state = result.task;
+      return result;
+    })
+  );
+  return { lines, canSee, state: state as CcTaskState | null };
 }
+
+export const fetchAllPlans = (query: Query) => fetchAllPages((page) => ccApi.plans({ ...query, page, limit: EXPORT_PAGE_SIZE }));
+
+export const fetchAllRecounts = (query: Query) => fetchAllPages((page) => ccApi.recountQueue({ ...query, page, limit: EXPORT_PAGE_SIZE }));
+
+export const fetchAllApprovals = (query: Query) => fetchAllPages((page) => ccApi.approvals({ ...query, page, limit: EXPORT_PAGE_SIZE }));
+
+export const fetchAllReconLines =(query: Query) => fetchAllPages((page) => ccApi.reconLines({ ...query, page, limit: LINE_PAGE_SIZE }));
+
+export const fetchAllPostingLines = (query: Query) => fetchAllPages((page) => ccApi.postingLines({ ...query, page, limit: LINE_PAGE_SIZE }));
