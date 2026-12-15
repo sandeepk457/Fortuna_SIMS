@@ -4,6 +4,7 @@
 // =========================
 const pool = require("../config/db");
 const bcrypt = require("bcrypt");
+const { signUserToken } = require("../middleware/auth");
 // const { v4: uuidv4 } = require("uuid");
 exports.signup = async (req, res) => {
 
@@ -119,6 +120,7 @@ if(!isMatch){
     // STEP 4 → Login success
     res.json({
       success:true,
+      token:signUserToken(masterUser.rows[0]),
       user:{
         full_name:user.rows[0].full_name,
         email:user.rows[0].email
