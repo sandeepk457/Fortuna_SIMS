@@ -7,7 +7,7 @@ const rules = require("../utils/cycleCountRules");
 const guard = require("../utils/cycleCountPermissions");
 
 const releaseSql = fs.readFileSync(
-  path.join(__dirname, "../../database/releases/2026-12-10_cycle-count-execution/001_count_execution.sql"),
+  path.join(__dirname, "../../database/fortuna_sims_db_changes.sql"),
   "utf8"
 );
 
@@ -36,7 +36,8 @@ const task = (overrides = {}) => ({
 
 test("execution: Paused is an open task status and is allowed by the release check constraint", () => {
   assert.deepEqual(rules.OPEN_TASK_STATUSES, ["Assigned", "In Progress", "Paused"]);
-  const check = releaseSql.slice(releaseSql.indexOf("assignment_status IN ("), releaseSql.indexOf("));", releaseSql.indexOf("assignment_status IN (")));
+  const start = releaseSql.lastIndexOf("assignment_status IN (");
+  const check = releaseSql.slice(start, releaseSql.indexOf("));", start));
   Object.values(rules.ASSIGNMENT_STATUS).forEach((status) => assert.ok(check.includes(`'${status}'`), status));
   assert.ok(releaseSql.includes(`'${rules.TASK_NUMBER_PREFIX}'`));
 });

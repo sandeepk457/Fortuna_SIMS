@@ -1,7 +1,13 @@
--- Fortuna SIMS | Cycle Count & Physical Audit (LLD 2.9) | schema
--- Release: 2026-12-08_cycle-count | Script 001 | Re-runnable (safe to run more than once)
+-- Fortuna SIMS | fortuna_sims_db | all database changes in one file
+-- Run: db-sync\Apply-FortunaSIMS-DbChanges.ps1 (or psql -v ON_ERROR_STOP=1 -f this file)
+-- Safe on every machine and safe to run again: each step checks first and skips what is already there.
+-- New changes go at the end as the next numbered section. Never edit or remove an earlier section.
 
 BEGIN;
+
+-- ============================================================================
+-- 01 | 2026-12-08 | Cycle Count & Physical Audit (LLD 2.9) | schema
+-- ============================================================================
 
 -- ---------------------------------------------------------------------------
 -- 1. Plan number counter: CC-YYYY-#### (Cycle) / PA-YYYY-#### (Physical)
@@ -490,5 +496,285 @@ CREATE TRIGGER trg_block_count_adjustment_change
 -- ---------------------------------------------------------------------------
 DROP TABLE IF EXISTS cycle_counts;
 DROP TABLE IF EXISTS cycle_count_summary_reports;
+
+-- ============================================================================
+-- 02 | 2026-12-08 | Cycle Count & Physical Audit (LLD 2.9) | configuration rows
+-- ============================================================================
+
+INSERT INTO cycle_count_settings (warehouse_id, tolerance_percent, high_value_threshold, max_recount_rounds, default_count_mode)
+VALUES (NULL, 5, 25000, 2, 'Blind')
+ON CONFLICT (warehouse_id) DO NOTHING;
+
+INSERT INTO cycle_count_reason_codes (reason_code, reason_name, sort_order)
+VALUES
+  ('COUNT_ERROR', 'Counting error', 10),
+  ('DAMAGED', 'Damaged', 20),
+  ('EXPIRED', 'Expired', 30),
+  ('FOUND', 'Found stock', 40),
+  ('MISPLACED', 'Misplaced', 50),
+  ('OPENING', 'Opening stock', 60),
+  ('PICK_ERROR', 'Picking error', 70),
+  ('RECEIPT_ERROR', 'Receiving error', 80),
+  ('THEFT_LOSS', 'Theft / loss', 90),
+  ('UOM_ERROR', 'Unit of measure error', 100),
+  ('OTHER', 'Other', 999)
+ON CONFLICT (reason_code) DO NOTHING;
+
+INSERT INTO approval_workflow_config (document_type, level, approver_role, min_amount)
+SELECT v.document_type, 1, 'Warehouse Manager', 0
+FROM (VALUES ('CYCLE_COUNT'), ('PHYSICAL_AUDIT')) AS v (document_type)
+WHERE NOT EXISTS (
+  SELECT 1 FROM approval_workflow_config c
+  WHERE c.document_type = v.document_type AND c.level = 1
+);
+
+-- ============================================================================
+-- 03 | 2026-12-10 | Cycle Count & Physical Audit (LLD 2.9) | CCP Assignment + freeze switch
+-- ============================================================================
+
+ALTER TABLE cycle_count_hdr
+  ADD COLUMN IF NOT EXISTS freeze_movements boolean NOT NULL DEFAULT false;
+ALTER TABLE cycle_count_hdr ALTER COLUMN freeze_movements SET DEFAULT true;
+
+ALTER TABLE cycle_count_task_assignments
+  ADD COLUMN IF NOT EXISTS allow_reassign boolean NOT NULL DEFAULT false;
+
+-- ============================================================================
+-- 04 | 2026-12-10 | Cycle Count & Physical Audit (LLD 2.9) | bins locked by an active count with freeze movements
+-- ============================================================================
+
+CREATE OR REPLACE VIEW v_cycle_count_locked_bins AS
+SELECT DISTINCT h.warehouse_id, b.bin_id, b.bin_code, h.cycle_count_id, h.count_number, h.count_status
+FROM cycle_count_hdr h
+JOIN warehouse_zones z ON z.warehouse_id = h.warehouse_id
+JOIN warehouse_aisles a ON a.zone_id = z.zone_id
+JOIN warehouse_racks r ON r.aisle_id = a.aisle_id
+JOIN warehouse_bins b ON b.rack_id = r.rack_id
+WHERE h.freeze_movements
+  AND h.count_status IN ('Released', 'In Progress', 'Reconciled', 'Pending Approval', 'Approved')
+  AND (
+    h.count_type = 'Physical'
+    OR EXISTS (
+      SELECT 1 FROM cycle_count_scope s
+      WHERE s.cycle_count_id = h.cycle_count_id AND s.scope_type = 'BIN'
+        AND (
+          s.bin_id = b.bin_id
+          OR (s.bin_id IS NULL AND s.rack_id = r.rack_id)
+          OR (s.bin_id IS NULL AND s.rack_id IS NULL AND s.zone_id = z.zone_id)
+        )
+    )
+    OR EXISTS (
+      SELECT 1 FROM cycle_count_dtl d
+      WHERE d.cycle_count_id = h.cycle_count_id AND d.bin_id = b.bin_id
+    )
+  );
+
+-- ============================================================================
+-- 05 | 2026-12-10 | Cycle Count & Physical Audit (LLD 2.9) | settings defaults, role permissions, settings history, reason code audit
+-- ============================================================================
+
+ALTER TABLE cycle_count_settings
+  ADD COLUMN IF NOT EXISTS default_frequency varchar(10),
+  ADD COLUMN IF NOT EXISTS default_include_blocked boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS default_include_expired boolean NOT NULL DEFAULT true,
+  ADD COLUMN IF NOT EXISTS default_freeze_movements boolean NOT NULL DEFAULT true;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_cc_settings_frequency') THEN
+    ALTER TABLE cycle_count_settings ADD CONSTRAINT chk_cc_settings_frequency CHECK (
+      default_frequency IS NULL OR default_frequency IN ('Daily', 'Weekly', 'Monthly'));
+  END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS cycle_count_role_permissions (
+  role       varchar(50) NOT NULL,
+  permission varchar(20) NOT NULL,
+  CONSTRAINT pk_cycle_count_role_permissions PRIMARY KEY (role, permission),
+  CONSTRAINT chk_cc_role_permission CHECK (permission IN ('manage', 'count', 'reconcile', 'approve', 'post', 'settings'))
+);
+
+INSERT INTO cycle_count_role_permissions (role, permission)
+SELECT v.role, v.permission
+FROM (VALUES
+  ('Admin', 'manage'),
+  ('Warehouse Manager', 'manage'),
+  ('Supervisor', 'manage'),
+  ('Warehouse Manager', 'count'),
+  ('Supervisor', 'count'),
+  ('Operator', 'count'),
+  ('Admin', 'reconcile'),
+  ('Warehouse Manager', 'reconcile'),
+  ('Supervisor', 'reconcile'),
+  ('Admin', 'approve'),
+  ('Warehouse Manager', 'approve'),
+  ('Admin', 'post'),
+  ('Warehouse Manager', 'post'),
+  ('Admin', 'settings')
+) AS v (role, permission)
+WHERE NOT EXISTS (SELECT 1 FROM cycle_count_role_permissions)
+ON CONFLICT (role, permission) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS cycle_count_settings_history (
+  history_id   uuid        NOT NULL DEFAULT gen_random_uuid(),
+  area         varchar(20) NOT NULL,
+  warehouse_id uuid,
+  ref_key      varchar(50),
+  old_values   jsonb,
+  new_values   jsonb,
+  changed_by   integer,
+  changed_at   timestamp   NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT pk_cycle_count_settings_history PRIMARY KEY (history_id),
+  CONSTRAINT fk_cc_settings_history_warehouse FOREIGN KEY (warehouse_id) REFERENCES warehouses (warehouse_id),
+  CONSTRAINT fk_cc_settings_history_changed_by FOREIGN KEY (changed_by) REFERENCES user_master (id),
+  CONSTRAINT chk_cc_settings_history_area CHECK (area IN ('Settings', 'Warehouse', 'Permissions', 'ReasonCode'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_cc_settings_history_changed_at ON cycle_count_settings_history (changed_at DESC);
+
+ALTER TABLE cycle_count_reason_codes
+  ADD COLUMN IF NOT EXISTS updated_at timestamp,
+  ADD COLUMN IF NOT EXISTS updated_by integer;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_cc_reason_codes_updated_by') THEN
+    ALTER TABLE cycle_count_reason_codes ADD CONSTRAINT fk_cc_reason_codes_updated_by
+      FOREIGN KEY (updated_by) REFERENCES user_master (id);
+  END IF;
+END $$;
+
+-- ============================================================================
+-- 06 | 2026-12-10 | Cycle Count & Physical Audit (LLD 2.9.8) | Count Execution: Paused status, task number, counter remarks
+-- ============================================================================
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_name = 'cycle_count_number_counters' AND column_name = 'prefix'
+               AND character_maximum_length < 3) THEN
+    ALTER TABLE cycle_count_number_counters ALTER COLUMN prefix TYPE varchar(3);
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_constraint
+             WHERE conname = 'chk_cc_counter_prefix' AND pg_get_constraintdef(oid) NOT LIKE '%CCT%') THEN
+    ALTER TABLE cycle_count_number_counters DROP CONSTRAINT chk_cc_counter_prefix;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_cc_counter_prefix') THEN
+    ALTER TABLE cycle_count_number_counters ADD CONSTRAINT chk_cc_counter_prefix CHECK (prefix IN ('CC', 'PA', 'CCT'));
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM pg_constraint
+             WHERE conname = 'chk_cc_assignment_status' AND pg_get_constraintdef(oid) NOT LIKE '%Paused%') THEN
+    ALTER TABLE cycle_count_task_assignments DROP CONSTRAINT chk_cc_assignment_status;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_cc_assignment_status') THEN
+    ALTER TABLE cycle_count_task_assignments ADD CONSTRAINT chk_cc_assignment_status CHECK (
+      assignment_status IN ('Assigned', 'In Progress', 'Paused', 'Submitted', 'Cancelled'));
+  END IF;
+END $$;
+
+ALTER TABLE cycle_count_task_assignments
+  ADD COLUMN IF NOT EXISTS task_number varchar(20),
+  ADD COLUMN IF NOT EXISTS counter_remarks varchar(500);
+
+WITH base AS (
+  SELECT assignment_id,
+         COALESCE(assigned_at, created_at, CURRENT_TIMESTAMP) AS at,
+         EXTRACT(YEAR FROM COALESCE(assigned_at, created_at, CURRENT_TIMESTAMP))::smallint AS yr
+  FROM cycle_count_task_assignments
+  WHERE task_number IS NULL
+), numbered AS (
+  SELECT b.assignment_id, b.yr,
+         COALESCE(c.last_seq, 0) + ROW_NUMBER() OVER (PARTITION BY b.yr ORDER BY b.at, b.assignment_id) AS seq
+  FROM base b
+  LEFT JOIN cycle_count_number_counters c ON c.prefix = 'CCT' AND c.year = b.yr
+)
+UPDATE cycle_count_task_assignments t
+SET task_number = 'CCT-' || n.yr || '-' || lpad(n.seq::text, GREATEST(4, length(n.seq::text)), '0')
+FROM numbered n
+WHERE t.assignment_id = n.assignment_id;
+
+INSERT INTO cycle_count_number_counters (prefix, year, last_seq)
+SELECT 'CCT', split_part(task_number, '-', 2)::smallint, MAX(split_part(task_number, '-', 3)::int)
+FROM cycle_count_task_assignments
+WHERE task_number LIKE 'CCT-%'
+GROUP BY split_part(task_number, '-', 2)
+ON CONFLICT (prefix, year) DO UPDATE
+  SET last_seq = GREATEST(cycle_count_number_counters.last_seq, EXCLUDED.last_seq);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_cc_assignment_task_number
+  ON cycle_count_task_assignments (task_number);
+
+-- ============================================================================
+-- 07 | 2026-12-11 | Cycle Count & Physical Audit (LLD 2.9.12) | Stock Adjustment Posting: adjustment batches + reversal
+-- ============================================================================
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_constraint
+             WHERE conname = 'chk_cc_counter_prefix' AND pg_get_constraintdef(oid) NOT LIKE '%ADJ%') THEN
+    ALTER TABLE cycle_count_number_counters DROP CONSTRAINT chk_cc_counter_prefix;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_cc_counter_prefix') THEN
+    ALTER TABLE cycle_count_number_counters ADD CONSTRAINT chk_cc_counter_prefix CHECK (prefix IN ('CC', 'PA', 'CCT', 'ADJ'));
+  END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS cycle_count_adjustment_batches (
+  batch_id uuid NOT NULL DEFAULT gen_random_uuid(),
+  batch_no varchar(20) NOT NULL,
+  cycle_count_id uuid NOT NULL,
+  batch_type varchar(10) NOT NULL,
+  reverses_batch_id uuid,
+  line_count integer NOT NULL DEFAULT 0,
+  qty_in numeric(18,3) NOT NULL DEFAULT 0,
+  qty_out numeric(18,3) NOT NULL DEFAULT 0,
+  net_value numeric(18,2) NOT NULL DEFAULT 0,
+  remarks varchar(500),
+  posted_by integer NOT NULL,
+  posted_at timestamp without time zone NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT pk_cc_adjustment_batches PRIMARY KEY (batch_id),
+  CONSTRAINT uq_cc_adjustment_batch_no UNIQUE (batch_no),
+  CONSTRAINT uq_cc_adjustment_batch_reverses UNIQUE (reverses_batch_id),
+  CONSTRAINT fk_cc_adj_batch_plan FOREIGN KEY (cycle_count_id) REFERENCES cycle_count_hdr(cycle_count_id),
+  CONSTRAINT fk_cc_adj_batch_reverses FOREIGN KEY (reverses_batch_id) REFERENCES cycle_count_adjustment_batches(batch_id),
+  CONSTRAINT fk_cc_adj_batch_posted_by FOREIGN KEY (posted_by) REFERENCES user_master(id),
+  CONSTRAINT chk_cc_adj_batch_type CHECK (batch_type IN ('POST', 'REVERSAL')),
+  CONSTRAINT chk_cc_adj_batch_reversal CHECK ((batch_type = 'REVERSAL') = (reverses_batch_id IS NOT NULL)),
+  CONSTRAINT chk_cc_adj_batch_totals CHECK (line_count >= 0 AND qty_in >= 0 AND qty_out >= 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cc_adj_batch_plan ON cycle_count_adjustment_batches (cycle_count_id);
+CREATE INDEX IF NOT EXISTS idx_cc_adj_batch_posted_at ON cycle_count_adjustment_batches (posted_at DESC);
+
+CREATE TABLE IF NOT EXISTS cycle_count_adjustment_batch_lines (
+  batch_id uuid NOT NULL,
+  inventory_transaction_id uuid NOT NULL,
+  cycle_count_dtl_id uuid NOT NULL,
+  unit_cost numeric(18,4) NOT NULL DEFAULT 0,
+  line_value numeric(18,2) NOT NULL DEFAULT 0,
+  CONSTRAINT pk_cc_adjustment_batch_lines PRIMARY KEY (batch_id, inventory_transaction_id),
+  CONSTRAINT uq_cc_adj_line_transaction UNIQUE (inventory_transaction_id),
+  CONSTRAINT fk_cc_adj_line_batch FOREIGN KEY (batch_id) REFERENCES cycle_count_adjustment_batches(batch_id),
+  CONSTRAINT fk_cc_adj_line_transaction FOREIGN KEY (inventory_transaction_id) REFERENCES inventory_transactions(inventory_transaction_id),
+  CONSTRAINT fk_cc_adj_line_dtl FOREIGN KEY (cycle_count_dtl_id) REFERENCES cycle_count_dtl(cycle_count_dtl_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cc_adj_line_dtl ON cycle_count_adjustment_batch_lines (cycle_count_dtl_id);
+
+-- ============================================================================
+-- 08 | 2027-01-01 | User role and status spelling: Cycle Count sign-in and role permissions use the exact names
+-- ============================================================================
+
+UPDATE user_master u
+SET role = v.role
+FROM (VALUES ('Admin'), ('Warehouse Manager'), ('Supervisor'), ('Operator'), ('Viewer')) AS v (role)
+WHERE lower(regexp_replace(btrim(u.role), '\s+', ' ', 'g')) = lower(v.role)
+  AND u.role <> v.role;
+
+UPDATE user_master
+SET status = 'Active'
+WHERE status <> 'Active'
+  AND lower(btrim(status)) = 'active';
 
 COMMIT;

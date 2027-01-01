@@ -33,10 +33,8 @@ test("bin lock: active only with freeze on and a status from Released to Approve
 });
 
 test("bin lock: the view uses the same statuses as BIN_LOCK_STATUSES", () => {
-  const sql = fs.readFileSync(
-    path.join(__dirname, "..", "..", "database", "releases", "2026-12-10_cycle-count-assignment", "002_locked_bins_view.sql"),
-    "utf8"
-  );
+  const file = fs.readFileSync(path.join(__dirname, "..", "..", "database", "fortuna_sims_db_changes.sql"), "utf8");
+  const sql = file.slice(file.lastIndexOf("CREATE OR REPLACE VIEW v_cycle_count_locked_bins"));
   const list = sql.match(/count_status IN \(([^)]*)\)/)[1];
   assert.deepEqual(list.split(",").map((value) => value.trim().replace(/^'|'$/g, "")), BIN_LOCK_STATUSES);
 });

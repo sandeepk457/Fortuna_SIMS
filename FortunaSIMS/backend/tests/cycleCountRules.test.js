@@ -7,10 +7,11 @@ const rules = require("../utils/cycleCountRules");
 const guard = require("../utils/cycleCountPermissions");
 
 const seedSql = fs.readFileSync(
-  path.join(__dirname, "../../database/releases/2026-12-10_cycle-count-assignment/003_settings_permissions.sql"),
+  path.join(__dirname, "../../database/fortuna_sims_db_changes.sql"),
   "utf8"
 );
-const seedBlock = seedSql.slice(seedSql.indexOf("FROM (VALUES"), seedSql.indexOf(") AS v (role, permission)"));
+const seedStart = seedSql.indexOf("FROM (VALUES", seedSql.indexOf("INSERT INTO cycle_count_role_permissions"));
+const seedBlock = seedSql.slice(seedStart, seedSql.indexOf(") AS v (role, permission)", seedStart));
 const seedGrants = [...seedBlock.matchAll(/\('([^']+)', '([^']+)'\)/g)].map(([, role, permission]) => ({ role, permission }));
 const seedMap = rules.buildPermissionMap(seedGrants);
 const access = (role, isCounter) => ({ permissions: rules.permissionsFor(seedMap, role), isCounter });
